@@ -1,0 +1,33 @@
+.toolbar { -fx-padding: 8 10 8 10; -fx-spacing: 8; }
+.title { -fx-font-size: 16px; -fx-font-weight: bold; -fx-padding: 0 0 0 8; }
+.status { -fx-padding: 4 10 6 10; -fx-opacity: 0.75; }
+.axis-label { -fx-font-size: 11px; -fx-opacity: 0.75; }
+.day-head { -fx-font-weight: bold; -fx-padding: 6 4 6 4; }
+.day-head.today, .month-num.today { -fx-text-fill: -fx-accent; }
+.day-head.holiday-head { -fx-text-fill: #e05a47; }
+.day-col { -fx-background-color: derive(-fx-base, 8%); -fx-border-color: derive(-fx-base, -15%); -fx-border-width: 0 0 0 1; }
+.day-col.holiday-col { -fx-background-color: rgba(224, 90, 71, 0.12); }
+.holiday-badge { -fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: #e05a47; }
+.grid-line { -fx-stroke: derive(-fx-base, -12%); }
+.hover { -fx-background-color: -fx-accent; -fx-opacity: 0.22; }
+.booking { -fx-background-color: derive(-fx-base, 18%); -fx-border-color: derive(-fx-base, -35%); -fx-background-radius: 4; -fx-border-radius: 4; -fx-padding: 2 5 2 5; -fx-font-size: 10px; }
+.booking.mine { -fx-background-color: -fx-accent; -fx-border-color: -fx-accent; -fx-text-fill: white; }
+.month-cell { -fx-background-color: derive(-fx-base, 8%); -fx-border-color: derive(-fx-base, -15%); -fx-padding: 6; -fx-cursor: hand; }
+.month-cell.holiday-cell { -fx-background-color: rgba(224, 90, 71, 0.12); }
+.month-cell:hover { -fx-background-color: derive(-fx-base, 20%); }
+.month-cell.other { -fx-opacity: 0.45; }
+.month-num { -fx-font-weight: bold; }
+.holiday-tag { -fx-font-size: 10px; -fx-font-weight: bold; -fx-text-fill: #e05a47; }
+.small { -fx-font-size: 11px; -fx-opacity: 0.85; }
+
+.theme-switch {
+    -fx-background-radius: 14;
+    -fx-border-radius: 14;
+    -fx-padding: 4 12 4 12;
+    -fx-cursor: hand;
+    -fx-font-weight: bold;
+}
+.theme-switch:selected {
+    -fx-background-color: -fx-accent;
+    -fx-text-fill: white;
+}
