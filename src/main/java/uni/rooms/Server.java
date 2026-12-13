@@ -273,11 +273,13 @@ public class Server {
 
         void list(LocalDate from, LocalDate to) throws SQLException {
             if (to.isBefore(from) || from.plusDays(180).isBefore(to)) throw new IllegalArgumentException();
-            String sql = "SELECT b.id, r.name, u.username, b.subject_name, b.class_group, t.full_name, b.start_ts, b.end_ts "
+            String sql = "SELECT b.id, r.name, u.username, s.name, cg.name, t.full_name, b.start_ts, b.end_ts "
                     + "FROM bookings b "
                     + "JOIN rooms r ON r.id=b.room_id "
                     + "JOIN users u ON u.id=b.user_id "
                     + "JOIN teachers t ON t.id=b.teacher_id "
+                    + "JOIN subjects s ON s.id=b.subject_id "
+                    + "JOIN class_groups cg ON cg.id=b.class_group_id "
                     + "WHERE b.start_ts>=? AND b.start_ts<? ORDER BY b.start_ts, r.name";
             try (var c = db(); var ps = c.prepareStatement(sql)) {
                 ps.setObject(1, from.atStartOfDay());
@@ -291,6 +293,22 @@ public class Server {
                 }
                 send(r.toArray(new String[0]));
             }
+        }
+
+        int ensureNamedValue(Connection c, String table, String name) throws SQLException {
+            String sql = "INSERT INTO " + table + " (name) VALUES (?) "
+                    + "ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id)";
+            try (var ps = c.prepareStatement(sql)) {
+                ps.setString(1, name);
+                ps.executeUpdate();
+            }
+            try (var ps = c.prepareStatement("SELECT id FROM " + table + " WHERE name=?")) {
+                ps.setString(1, name);
+                try (var rs = ps.executeQuery()) {
+                    if (rs.next()) return rs.getInt(1);
+                }
+            }
+            throw new SQLException("Could not resolve " + table + " value");
         }
 
         void book(int roomId, LocalDateTime start, int minutes, String subjectRaw, String groupRaw,
@@ -349,6 +367,8 @@ public class Server {
             }
 
             int created = 0;
+            int classGroupId = 0;
+            int subjectId = 0;
             synchronized (BOOK_LOCK) {
                 try (var c = db()) {
                     c.setAutoCommit(false);
@@ -371,20 +391,24 @@ public class Server {
                                     continue;
                                 }
                             }
+                            if (classGroupId == 0) {
+                                classGroupId = ensureNamedValue(c, "class_groups", classGroup);
+                                subjectId = ensureNamedValue(c, "subjects", subject);
+                            }
                             try (var ps = c.prepareStatement(
-                                    "INSERT INTO bookings(room_id,user_id,teacher_id,class_group,subject_name,start_ts,end_ts) "
+                                    "INSERT INTO bookings(room_id,user_id,teacher_id,class_group_id,subject_id,start_ts,end_ts) "
                                             + "VALUES(?,?,?,?,?,?,?)")) {
                                 ps.setInt(1, roomId);
                                 ps.setInt(2, userId);
                                 ps.setInt(3, teacherId);
-                                ps.setString(4, classGroup);
-                                ps.setString(5, subject);
+                                ps.setInt(4, classGroupId);
+                                ps.setInt(5, subjectId);
                                 ps.setObject(6, s);
                                 ps.setObject(7, e);
                                 ps.executeUpdate();
                             } catch (SQLIntegrityConstraintViolationException ex) {
                                 c.rollback();
-                                send("ERR", "Invalid room or teacher selected");
+                                send("ERR", "Invalid room, teacher, class/group, or subject selected");
                                 return;
                             }
                             created++;

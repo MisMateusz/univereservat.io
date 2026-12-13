@@ -1,0 +1,37 @@
+# Start everything:   copy .env.example .env   (then edit the passwords)   and   docker compose up -d --build
+# Admin password (printed once, on the first start):   docker compose logs server
+services:
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASS:?set DB_ROOT_PASS in .env}
+      MYSQL_DATABASE: uni_rooms
+      MYSQL_USER: rooms
+      MYSQL_PASSWORD: ${DB_PASS:?set DB_PASS in .env}
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro   # runs once, on the first start with an empty volume
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  server:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_URL: jdbc:mysql://db:3306/uni_rooms
+      DB_USER: rooms
+      DB_PASS: ${DB_PASS:?set DB_PASS in .env}
+      TZ: Europe/Warsaw
+    ports:
+      - "5555:5555"      # clients connect to <this computer>:5555; the database port is not published
+
+volumes:
+  db-data:
