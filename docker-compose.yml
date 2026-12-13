@@ -26,7 +26,7 @@ services:
       db:
         condition: service_healthy
     environment:
-      DB_URL: jdbc:mysql://db:3306/uni_rooms
+      DB_URL: "jdbc:mysql://db:3306/uni_rooms"
       DB_USER: rooms
       DB_PASS: ${DB_PASS:?set DB_PASS in .env}
       TZ: Europe/Warsaw
