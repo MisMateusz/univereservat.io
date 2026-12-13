@@ -3,6 +3,7 @@ package uni.rooms;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.io.*;
+import java.net.Socket;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.TemporalAdjusters;
@@ -17,8 +18,6 @@ import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import javafx.scene.shape.Line;
 import javafx.stage.Stage;
-import javax.net.ssl.SSLSocket;
-import javax.net.ssl.SSLSocketFactory;
 
 public class ClientApp extends Application {
     enum GroupBy {
@@ -218,11 +217,7 @@ public class ClientApp extends Application {
 
     void connectionLoop() {
         while (true) {
-            try (var s = (SSLSocket) SSLSocketFactory.getDefault().createSocket(HOST, PORT)) {
-                var params = s.getSSLParameters();
-                params.setEndpointIdentificationAlgorithm("HTTPS"); // verify the server name
-                s.setSSLParameters(params);
-                s.startHandshake();
+            try (var s = new Socket(HOST, PORT)) {
                 var w = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), UTF_8), true);
                 var in = new BufferedReader(new InputStreamReader(s.getInputStream(), UTF_8));
                 out = w;

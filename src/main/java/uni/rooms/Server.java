@@ -12,8 +12,6 @@ import java.sql.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
-import javax.net.ssl.SSLServerSocketFactory;
-import javax.net.ssl.SSLSocket;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 
@@ -26,7 +24,6 @@ import javax.crypto.spec.PBEKeySpec;
  *   CANCEL id | CANCELSERIES id | EDIT id roomId startIso minutes subject classGroup teacherId |
  *   FREE startIso minutes seats | SETROLE username role |
  *   ADDROOM name seats | ADDCLASS name size | SETCLASSSIZE name size | ADDTEACHER fullName
- * The connection is TLS; keystore is set with -Djavax.net.ssl.keyStore / keyStorePassword.
  * Server -> client:
  *   OK msg | ERR msg | LOGGED role username | LOGGEDOUT |
  *   ROOMS item... | CLASSES item... | TEACHERS item... | BOOKINGS item... |
@@ -48,7 +45,7 @@ public class Server {
     public static void main(String[] args) throws Exception {
         ensureAdmin();
         ExecutorService pool = Executors.newCachedThreadPool();
-        try (ServerSocket ss = SSLServerSocketFactory.getDefault().createServerSocket(PORT)) {
+        try (ServerSocket ss = new ServerSocket(PORT)) {
             System.out.println("Listening on port " + PORT);
             while (true) pool.execute(new Client(ss.accept()));
         }
@@ -167,7 +164,6 @@ public class Server {
 
         @Override public void run() {
             try (sock; var in = new BufferedReader(new InputStreamReader(sock.getInputStream(), UTF_8))) {
-                ((SSLSocket) sock).startHandshake(); // fail early, before joining broadcasts
                 out = new PrintWriter(new OutputStreamWriter(sock.getOutputStream(), UTF_8), true);
                 clients.add(this);
                 String line;
