@@ -12,6 +12,8 @@ import java.sql.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import javax.net.ssl.SSLServerSocketFactory;
+import javax.net.ssl.SSLSocket;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 
@@ -21,10 +23,14 @@ import javax.crypto.spec.PBEKeySpec;
  *   REGISTER u p | LOGIN u p | LOGOUT |
  *   ROOMS | CLASSES | TEACHERS | LIST fromDate toDate |
  *   BOOK roomId startIso minutes subject classGroup teacherId repeatMode repeatCount |
- *   CANCEL id | ADDROOM name seats | ADDCLASS name | ADDTEACHER fullName
+ *   CANCEL id | CANCELSERIES id | EDIT id roomId startIso minutes subject classGroup teacherId |
+ *   FREE startIso minutes seats | SETROLE username role |
+ *   ADDROOM name seats | ADDCLASS name size | SETCLASSSIZE name size | ADDTEACHER fullName
+ * The connection is TLS; keystore is set with -Djavax.net.ssl.keyStore / keyStorePassword.
  * Server -> client:
  *   OK msg | ERR msg | LOGGED role username | LOGGEDOUT |
- *   ROOMS item... | CLASSES item... | TEACHERS item... | BOOKINGS item... | CHANGED
+ *   ROOMS item... | CLASSES item... | TEACHERS item... | BOOKINGS item... |
+ *   FREEROOMS item... | CHANGED
  */
 public class Server {
     static final int PORT = 5555;
@@ -42,7 +48,7 @@ public class Server {
     public static void main(String[] args) throws Exception {
         ensureAdmin();
         ExecutorService pool = Executors.newCachedThreadPool();
-        try (ServerSocket ss = new ServerSocket(PORT)) {
+        try (ServerSocket ss = SSLServerSocketFactory.getDefault().createServerSocket(PORT)) {
             System.out.println("Listening on port " + PORT);
             while (true) pool.execute(new Client(ss.accept()));
         }
@@ -152,8 +158,8 @@ public class Server {
     static class Client implements Runnable {
         final Socket sock;
         PrintWriter out;
-        int userId;
-        boolean admin;
+        volatile int userId;
+        volatile boolean admin;
 
         Client(Socket s) { sock = s; }
 
@@ -161,6 +167,7 @@ public class Server {
 
         @Override public void run() {
             try (sock; var in = new BufferedReader(new InputStreamReader(sock.getInputStream(), UTF_8))) {
+                ((SSLSocket) sock).startHandshake(); // fail early, before joining broadcasts
                 out = new PrintWriter(new OutputStreamWriter(sock.getOutputStream(), UTF_8), true);
                 clients.add(this);
                 String line;
@@ -207,7 +214,15 @@ public class Server {
                 }
                 case "CANCEL" -> { if (loggedIn()) cancel(Integer.parseInt(f[1])); }
                 case "ADDROOM" -> { if (loggedIn()) addRoom(f[1], Integer.parseInt(f[2])); }
-                case "ADDCLASS" -> { if (loggedIn()) addClass(f[1]); }
+                case "ADDCLASS" -> { if (loggedIn()) addClass(f[1], Integer.parseInt(f[2])); }
+                case "SETCLASSSIZE" -> { if (loggedIn()) setClassSize(f[1], Integer.parseInt(f[2])); }
+                case "CANCELSERIES" -> { if (loggedIn()) cancelSeries(Integer.parseInt(f[1])); }
+                case "EDIT" -> {
+                    if (loggedIn()) edit(Integer.parseInt(f[1]), Integer.parseInt(f[2]), LocalDateTime.parse(f[3]),
+                            Integer.parseInt(f[4]), f[5], f[6], Integer.parseInt(f[7]));
+                }
+                case "FREE" -> freeRooms(LocalDateTime.parse(f[1]), Integer.parseInt(f[2]), Integer.parseInt(f[3]));
+                case "SETROLE" -> { if (loggedIn()) setRole(f[1], f[2]); }
                 case "ADDTEACHER" -> { if (loggedIn()) addTeacher(f[1]); }
                 default -> send("ERR", "Unknown command");
             }
@@ -273,7 +288,7 @@ public class Server {
 
         void list(LocalDate from, LocalDate to) throws SQLException {
             if (to.isBefore(from) || from.plusDays(180).isBefore(to)) throw new IllegalArgumentException();
-            String sql = "SELECT b.id, r.name, u.username, s.name, cg.name, t.full_name, b.start_ts, b.end_ts "
+            String sql = "SELECT b.id, r.name, u.username, s.name, cg.name, t.full_name, b.start_ts, b.end_ts, b.series_id "
                     + "FROM bookings b "
                     + "JOIN rooms r ON r.id=b.room_id "
                     + "JOIN users u ON u.id=b.user_id "
@@ -289,7 +304,8 @@ public class Server {
                 while (rs.next()) {
                     r.add(rs.getInt(1) + "|" + rs.getString(2) + "|" + rs.getString(3) + "|"
                             + rs.getString(4) + "|" + rs.getString(5) + "|" + rs.getString(6) + "|"
-                            + rs.getObject(7, LocalDateTime.class) + "|" + rs.getObject(8, LocalDateTime.class));
+                            + rs.getObject(7, LocalDateTime.class) + "|" + rs.getObject(8, LocalDateTime.class) + "|"
+                            + (rs.getString(9) == null ? "0" : "1"));
                 }
                 send(r.toArray(new String[0]));
             }
@@ -309,6 +325,47 @@ public class Server {
                 }
             }
             throw new SQLException("Could not resolve " + table + " value");
+        }
+
+        /** Returns why the slot cannot be used, or null. ignoreId is the booking being edited (0 = none). */
+        String conflict(Connection c, int ignoreId, int roomId, int teacherId, int groupId,
+                        LocalDateTime start, LocalDateTime end) throws SQLException {
+            String sql = "SELECT room_id, teacher_id FROM bookings WHERE start_ts<? AND end_ts>? AND id<>? "
+                    + "AND (room_id=? OR teacher_id=? OR class_group_id=?)";
+            try (var ps = c.prepareStatement(sql)) {
+                ps.setObject(1, end);
+                ps.setObject(2, start);
+                ps.setInt(3, ignoreId);
+                ps.setInt(4, roomId);
+                ps.setInt(5, teacherId);
+                ps.setInt(6, groupId);
+                try (var rs = ps.executeQuery()) {
+                    boolean room = false, teacher = false, any = false;
+                    while (rs.next()) {
+                        any = true;
+                        room |= rs.getInt(1) == roomId;
+                        teacher |= rs.getInt(2) == teacherId;
+                    }
+                    if (!any) return null;
+                    if (room) return "That room is already booked at that time";
+                    if (teacher) return "The teacher already has a class at that time";
+                    return "The class/group already has a class at that time";
+                }
+            }
+        }
+
+        String capacityProblem(Connection c, int roomId, int groupId) throws SQLException {
+            String sql = "SELECT r.capacity, g.size FROM rooms r, class_groups g WHERE r.id=? AND g.id=?";
+            try (var ps = c.prepareStatement(sql)) {
+                ps.setInt(1, roomId);
+                ps.setInt(2, groupId);
+                try (var rs = ps.executeQuery()) {
+                    if (!rs.next()) return "Invalid room or class/group";
+                    if (rs.getInt(2) > rs.getInt(1))
+                        return "Room too small: " + rs.getInt(1) + " seats for a group of " + rs.getInt(2);
+                    return null;
+                }
+            }
         }
 
         void book(int roomId, LocalDateTime start, int minutes, String subjectRaw, String groupRaw,
@@ -367,37 +424,35 @@ public class Server {
             }
 
             int created = 0;
-            int classGroupId = 0;
-            int subjectId = 0;
+            String seriesId = occurrences > 1 ? UUID.randomUUID().toString() : null;
             synchronized (BOOK_LOCK) {
                 try (var c = db()) {
                     c.setAutoCommit(false);
                     try {
+                        int classGroupId = ensureNamedValue(c, "class_groups", classGroup);
+                        int subjectId = ensureNamedValue(c, "subjects", subject);
+                        String tooSmall = capacityProblem(c, roomId, classGroupId);
+                        if (tooSmall != null) {
+                            c.rollback();
+                            send("ERR", tooSmall);
+                            return;
+                        }
                         for (var pair : slots) {
                             LocalDateTime s = pair[0];
                             LocalDateTime e = pair[1];
-                            try (var ps = c.prepareStatement(
-                                    "SELECT 1 FROM bookings WHERE room_id=? AND start_ts<? AND end_ts>?")) {
-                                ps.setInt(1, roomId);
-                                ps.setObject(2, e);
-                                ps.setObject(3, s);
-                                if (ps.executeQuery().next()) {
-                                    if (occurrences == 1) {
-                                        c.rollback();
-                                        send("ERR", "That room is already booked at that time");
-                                        return;
-                                    }
-                                    skipped.add(s.toLocalDate() + " (conflict)");
-                                    continue;
+                            String clash = conflict(c, 0, roomId, teacherId, classGroupId, s, e);
+                            if (clash != null) {
+                                if (occurrences == 1) {
+                                    c.rollback();
+                                    send("ERR", clash);
+                                    return;
                                 }
-                            }
-                            if (classGroupId == 0) {
-                                classGroupId = ensureNamedValue(c, "class_groups", classGroup);
-                                subjectId = ensureNamedValue(c, "subjects", subject);
+                                skipped.add(s.toLocalDate() + " (" + clash + ")");
+                                continue;
                             }
                             try (var ps = c.prepareStatement(
-                                    "INSERT INTO bookings(room_id,user_id,teacher_id,class_group_id,subject_id,start_ts,end_ts) "
-                                            + "VALUES(?,?,?,?,?,?,?)")) {
+                                    "INSERT INTO bookings(room_id,user_id,teacher_id,class_group_id,subject_id,start_ts,end_ts,series_id) "
+                                            + "VALUES(?,?,?,?,?,?,?,?)")) {
                                 ps.setInt(1, roomId);
                                 ps.setInt(2, userId);
                                 ps.setInt(3, teacherId);
@@ -405,6 +460,7 @@ public class Server {
                                 ps.setInt(5, subjectId);
                                 ps.setObject(6, s);
                                 ps.setObject(7, e);
+                                ps.setString(8, seriesId);
                                 ps.executeUpdate();
                             } catch (SQLIntegrityConstraintViolationException ex) {
                                 c.rollback();
@@ -413,6 +469,7 @@ public class Server {
                             }
                             created++;
                         }
+                        if (created == 0) c.rollback(); // do not keep new group/subject names
                         c.commit();
                     } catch (SQLException ex) {
                         c.rollback();
@@ -450,6 +507,137 @@ public class Server {
             broadcast();
         }
 
+        void edit(int id, int roomId, LocalDateTime start, int minutes, String subjectRaw, String groupRaw,
+                  int teacherId) throws SQLException {
+            if (!admin) { send("ERR", "Only admins can edit reservations"); return; }
+            String subject = sanitizeField(subjectRaw, 100);
+            String classGroup = sanitizeField(groupRaw, 60);
+            if (subject == null || classGroup == null || teacherId <= 0) {
+                send("ERR", "Subject, class/group, and teacher from database are required");
+                return;
+            }
+            String err = validateSingle(start, minutes, LocalDateTime.now());
+            if (err != null) { send("ERR", err); return; }
+            LocalDateTime end = start.plusMinutes(minutes);
+            synchronized (BOOK_LOCK) {
+                try (var c = db()) {
+                    c.setAutoCommit(false);
+                    try {
+                        int groupId = ensureNamedValue(c, "class_groups", classGroup);
+                        int subjectId = ensureNamedValue(c, "subjects", subject);
+                        String problem = capacityProblem(c, roomId, groupId);
+                        if (problem == null) problem = conflict(c, id, roomId, teacherId, groupId, start, end);
+                        if (problem != null) { c.rollback(); send("ERR", problem); return; }
+                        try (var ps = c.prepareStatement("UPDATE bookings SET room_id=?, teacher_id=?, "
+                                + "class_group_id=?, subject_id=?, start_ts=?, end_ts=? WHERE id=?")) {
+                            ps.setInt(1, roomId);
+                            ps.setInt(2, teacherId);
+                            ps.setInt(3, groupId);
+                            ps.setInt(4, subjectId);
+                            ps.setObject(5, start);
+                            ps.setObject(6, end);
+                            ps.setInt(7, id);
+                            if (ps.executeUpdate() == 0) {
+                                c.rollback();
+                                send("ERR", "Reservation no longer exists");
+                                return;
+                            }
+                        }
+                        c.commit();
+                    } catch (SQLIntegrityConstraintViolationException ex) {
+                        c.rollback();
+                        send("ERR", "Invalid room or teacher selected");
+                        return;
+                    } catch (SQLException ex) {
+                        c.rollback();
+                        throw ex;
+                    }
+                }
+            }
+            send("OK", "Reservation updated");
+            broadcast();
+        }
+
+        /** Removes all future occurrences of the series; past ones stay as history. */
+        void cancelSeries(int id) throws SQLException {
+            if (!admin) { send("ERR", "Only admins can cancel reservations"); return; }
+            String series = null;
+            int removed = 0;
+            try (var c = db()) {
+                try (var ps = c.prepareStatement("SELECT series_id FROM bookings WHERE id=?")) {
+                    ps.setInt(1, id);
+                    var rs = ps.executeQuery();
+                    if (rs.next()) series = rs.getString(1);
+                }
+                if (series != null) {
+                    try (var ps = c.prepareStatement("DELETE FROM bookings WHERE series_id=? AND start_ts>?")) {
+                        ps.setString(1, series);
+                        ps.setObject(2, LocalDateTime.now());
+                        removed = ps.executeUpdate();
+                    }
+                }
+            }
+            if (removed == 0) { send("ERR", "No future reservations in this series"); return; }
+            send("OK", "Cancelled " + removed + " reservations");
+            broadcast();
+        }
+
+        void freeRooms(LocalDateTime start, int minutes, int seats) throws SQLException {
+            String err = validateSingle(start, minutes, LocalDateTime.now());
+            if (err != null) { send("ERR", err); return; }
+            String sql = "SELECT id,name,capacity FROM rooms WHERE capacity>=? AND id NOT IN "
+                    + "(SELECT room_id FROM bookings WHERE start_ts<? AND end_ts>?) ORDER BY capacity, name";
+            try (var c = db(); var ps = c.prepareStatement(sql)) {
+                ps.setInt(1, seats);
+                ps.setObject(2, start.plusMinutes(minutes));
+                ps.setObject(3, start);
+                var rs = ps.executeQuery();
+                List<String> r = new ArrayList<>(List.of("FREEROOMS"));
+                while (rs.next()) r.add(rs.getInt(1) + "|" + rs.getString(2) + "|" + rs.getInt(3));
+                send(r.toArray(new String[0]));
+            }
+        }
+
+        void setRole(String username, String role) throws SQLException {
+            if (!admin) { send("ERR", "Admins only"); return; }
+            if (!role.equals("admin") && !role.equals("user")) { send("ERR", "Unknown role"); return; }
+            int target;
+            try (var c = db()) {
+                try (var ps = c.prepareStatement("SELECT id FROM users WHERE username=?")) {
+                    ps.setString(1, username);
+                    var rs = ps.executeQuery();
+                    if (!rs.next()) { send("ERR", "No such user"); return; }
+                    target = rs.getInt(1);
+                }
+                if (target == userId) { send("ERR", "You cannot change your own role"); return; }
+                try (var ps = c.prepareStatement("UPDATE users SET role=? WHERE id=?")) {
+                    ps.setString(1, role);
+                    ps.setInt(2, target);
+                    ps.executeUpdate();
+                }
+            }
+            // apply to sessions that are already logged in
+            for (Client other : clients) {
+                if (other.userId == target) {
+                    other.admin = role.equals("admin");
+                    other.send("LOGGED", role, username);
+                }
+            }
+            send("OK", "Role changed");
+        }
+
+        void setClassSize(String name, int size) throws SQLException {
+            if (!admin) { send("ERR", "Admins only"); return; }
+            if (size < 0) { send("ERR", "Size cannot be negative"); return; }
+            try (var c = db(); var ps = c.prepareStatement("UPDATE class_groups SET size=? WHERE name=?")) {
+                ps.setInt(1, size);
+                ps.setString(2, name.trim());
+                if (ps.executeUpdate() == 0) { send("ERR", "No such class/group"); return; }
+            }
+            send("OK", "Group size saved");
+            broadcast();
+        }
+
         void addRoom(String name, int seats) throws SQLException {
             if (!admin) { send("ERR", "Admins only"); return; }
             String clean = sanitizeField(name, 50);
@@ -469,15 +657,16 @@ public class Server {
             broadcast();
         }
 
-        void addClass(String name) throws SQLException {
+        void addClass(String name, int size) throws SQLException {
             if (!admin) { send("ERR", "Admins only"); return; }
             String clean = sanitizeField(name, 60);
-            if (clean == null) {
-                send("ERR", "Class/group name must be 1-60 characters");
+            if (clean == null || size < 0) {
+                send("ERR", "Class/group name must be 1-60 characters, size 0 or more");
                 return;
             }
-            try (var c = db(); var ps = c.prepareStatement("INSERT INTO class_groups(name) VALUES(?)")) {
+            try (var c = db(); var ps = c.prepareStatement("INSERT INTO class_groups(name,size) VALUES(?,?)")) {
                 ps.setString(1, clean);
+                ps.setInt(2, size);
                 ps.executeUpdate();
             } catch (SQLIntegrityConstraintViolationException e) {
                 send("ERR", "Class/group already exists");

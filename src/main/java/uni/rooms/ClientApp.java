@@ -3,7 +3,6 @@ package uni.rooms;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.io.*;
-import java.net.Socket;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.TemporalAdjusters;
@@ -18,6 +17,8 @@ import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import javafx.scene.shape.Line;
 import javafx.stage.Stage;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 public class ClientApp extends Application {
     enum GroupBy {
@@ -62,7 +63,8 @@ public class ClientApp extends Application {
             String classGroup,
             String teacher,
             LocalDateTime start,
-            LocalDateTime end
+            LocalDateTime end,
+            boolean series
     ) {
         static Booking parse(String s) {
             var p = s.split("\\|", -1);
@@ -74,7 +76,8 @@ public class ClientApp extends Application {
                     p[4],
                     p[5],
                     LocalDateTime.parse(p[6]),
-                    LocalDateTime.parse(p[7])
+                    LocalDateTime.parse(p[7]),
+                    p[8].equals("1")
             );
         }
     }
@@ -112,6 +115,7 @@ public class ClientApp extends Application {
 
     Dialog<Void> loginDlg;
     Label loginMsg;
+    ListView<Room> freeList; // non-null while the free-room dialog is open
 
     final ToggleGroup viewGroup = new ToggleGroup();
     final ComboBox<GroupBy> groupByBox = new ComboBox<>();
@@ -159,6 +163,9 @@ public class ClientApp extends Application {
         configureBtn.setVisible(false);
         configureBtn.managedProperty().bind(configureBtn.visibleProperty());
 
+        var freeBtn = new Button("Free rooms");
+        freeBtn.setOnAction(e -> showFreeRooms());
+
         themeSwitch.getStyleClass().add("theme-switch");
         themeSwitch.setSelected(!dark);
         updateThemeSwitchText();
@@ -173,7 +180,7 @@ public class ClientApp extends Application {
         HBox.setHgrow(sp1, Priority.ALWAYS);
         HBox.setHgrow(sp2, Priority.ALWAYS);
         var bar = new HBox(8, prev, today, next, title, sp1, groupByBox, targetFilter, views, sp2,
-                who, configureBtn, auth, themeSwitch);
+                who, freeBtn, configureBtn, auth, themeSwitch);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.getStyleClass().add("toolbar");
         status.getStyleClass().add("status");
@@ -187,7 +194,7 @@ public class ClientApp extends Application {
         applyTheme();
         rebuildFilterOptions();
         stage.setScene(scene);
-        stage.setMinWidth(980);
+        stage.setMinWidth(1080);
         stage.setTitle("University Timetable & Reservations");
         stage.show();
         render();
@@ -211,7 +218,11 @@ public class ClientApp extends Application {
 
     void connectionLoop() {
         while (true) {
-            try (var s = new Socket(HOST, PORT)) {
+            try (var s = (SSLSocket) SSLSocketFactory.getDefault().createSocket(HOST, PORT)) {
+                var params = s.getSSLParameters();
+                params.setEndpointIdentificationAlgorithm("HTTPS"); // verify the server name
+                s.setSSLParameters(params);
+                s.startHandshake();
                 var w = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), UTF_8), true);
                 var in = new BufferedReader(new InputStreamReader(s.getInputStream(), UTF_8));
                 out = w;
@@ -260,7 +271,13 @@ public class ClientApp extends Application {
                 if (loginDlg != null) loginDlg.close();
             }
             case "LOGGEDOUT" -> { user = null; admin = false; updateAuth(); render(); }
-            case "OK", "ERR" -> { if (loginDlg != null) loginMsg.setText(f[1]); else status.setText(f[1]); }
+            case "OK", "ERR" -> {
+                if (loginDlg != null) loginMsg.setText(f[1]);
+                else {
+                    status.setText(f[1]);
+                    if (freeList != null) freeList.setPlaceholder(new Label(f[1]));
+                }
+            }
             case "ROOMS" -> {
                 rooms = Arrays.stream(f).skip(1).map(Room::parse).toList();
                 rebuildFilterOptions();
@@ -280,6 +297,9 @@ public class ClientApp extends Application {
                 bookings = Arrays.stream(f).skip(1).map(Booking::parse).toList();
                 rebuildFilterOptions();
                 render();
+            }
+            case "FREEROOMS" -> {
+                if (freeList != null) freeList.getItems().setAll(Arrays.stream(f).skip(1).map(Room::parse).toList());
             }
             default -> { }
         }
@@ -672,38 +692,34 @@ public class ClientApp extends Application {
             status.setText("That time is in the past");
             return;
         }
+        bookingForm(start, null);
+    }
 
+    /** New reservation when existing == null, otherwise edit of that single reservation. */
+    void bookingForm(LocalDateTime start, Booking existing) {
         var dlg = new Dialog<ButtonType>();
-        dlg.setTitle("New reservation");
-        dlg.setHeaderText("Start: " + start.format(SLOT));
+        dlg.setTitle(existing == null ? "New reservation" : "Edit reservation");
+        dlg.setHeaderText(existing == null ? "Start: " + start.format(SLOT) : "Change date, time or details");
 
         var roomChoice = new ComboBox<Room>();
         roomChoice.getItems().setAll(rooms);
         roomChoice.setValue(rooms.get(0));
 
+        var datePick = new DatePicker(start.toLocalDate());
+        var timeChoice = timeBox(start.toLocalTime());
+
         var durationChoice = new ComboBox<Integer>();
-        for (int m : BLOCKS) {
-            LocalDateTime end = start.plusMinutes(m);
-            if (end.toLocalDate().equals(start.toLocalDate()) && !end.toLocalTime().isAfter(CLOSE)) {
-                durationChoice.getItems().add(m);
+        durationChoice.getItems().setAll(Arrays.stream(BLOCKS).boxed().toList());
+        if (existing == null) { // offer only lengths that end before closing time
+            durationChoice.getItems().removeIf(m -> start.toLocalTime().plusMinutes(m).isAfter(CLOSE));
+            if (durationChoice.getItems().isEmpty()) {
+                status.setText("Not enough time before 21:15 for a 1:30 lesson");
+                return;
             }
         }
-        if (durationChoice.getItems().isEmpty()) {
-            status.setText("Not enough time before 21:15 for a 1:30 lesson");
-            return;
-        }
-        durationChoice.setCellFactory(lv -> new ListCell<>() {
-            @Override protected void updateItem(Integer m, boolean empty) {
-                super.updateItem(m, empty);
-                setText(empty || m == null ? "" : fmt(m) + " (until " + start.plusMinutes(m).format(HM) + ")");
-            }
-        });
-        durationChoice.setButtonCell(new ListCell<>() {
-            @Override protected void updateItem(Integer m, boolean empty) {
-                super.updateItem(m, empty);
-                setText(empty || m == null ? "" : fmt(m) + " (until " + start.plusMinutes(m).format(HM) + ")");
-            }
-        });
+        LocalDateTime shownStart = existing == null ? start : null;
+        durationChoice.setCellFactory(lv -> durationCell(shownStart));
+        durationChoice.setButtonCell(durationCell(shownStart));
         durationChoice.setValue(durationChoice.getItems().get(0));
 
         var subjectField = new TextField();
@@ -728,17 +744,33 @@ public class ClientApp extends Application {
         countSpinner.setDisable(true);
         repeatChoice.setOnAction(e -> countSpinner.setDisable("No repetition".equals(repeatChoice.getValue())));
 
+        if (existing != null) {
+            rooms.stream().filter(r -> r.name().equals(existing.room())).findFirst().ifPresent(roomChoice::setValue);
+            teachers.stream().filter(t -> t.fullName().equals(existing.teacher())).findFirst()
+                    .ifPresent(teacherChoice::setValue);
+            durationChoice.setValue((int) Duration.between(existing.start(), existing.end()).toMinutes());
+            subjectField.setText(existing.subject());
+            classChoice.setValue(existing.classGroup());
+        }
+
         var form = new GridPane();
         form.setHgap(10);
         form.setVgap(8);
         form.setPadding(new Insets(12));
         form.addRow(0, new Label("Room:"), roomChoice);
-        form.addRow(1, new Label("Lesson length:"), durationChoice);
-        form.addRow(2, new Label("Subject:"), subjectField);
-        form.addRow(3, new Label("Class / Group:"), classChoice);
-        form.addRow(4, new Label("Teacher:"), teacherChoice);
-        form.addRow(5, new Label("Repetition:"), repeatChoice);
-        form.addRow(6, new Label("Occurrences:"), countSpinner);
+        int row = 1;
+        if (existing != null) {
+            form.addRow(row++, new Label("Date:"), datePick);
+            form.addRow(row++, new Label("Start:"), timeChoice);
+        }
+        form.addRow(row++, new Label("Lesson length:"), durationChoice);
+        form.addRow(row++, new Label("Subject:"), subjectField);
+        form.addRow(row++, new Label("Class / Group:"), classChoice);
+        form.addRow(row++, new Label("Teacher:"), teacherChoice);
+        if (existing == null) {
+            form.addRow(row++, new Label("Repetition:"), repeatChoice);
+            form.addRow(row, new Label("Occurrences:"), countSpinner);
+        }
 
         dlg.getDialogPane().setContent(form);
         dlg.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
@@ -752,6 +784,14 @@ public class ClientApp extends Application {
                     ? classChoice.getEditor().getText().trim()
                     : (classChoice.getValue() == null ? "" : classChoice.getValue().trim());
             if (r == null || mins == null || teacher == null) return;
+
+            if (existing != null) {
+                if (datePick.getValue() == null) return;
+                send("EDIT\t" + existing.id() + "\t" + r.id() + "\t"
+                        + datePick.getValue().atTime(timeChoice.getValue()) + "\t" + mins + "\t"
+                        + subjectField.getText().trim() + "\t" + cls + "\t" + teacher.id());
+                return;
+            }
 
             String mode = switch (repeatChoice.getValue()) {
                 case "Every week" -> "WEEKLY";
@@ -768,6 +808,23 @@ public class ClientApp extends Application {
         });
     }
 
+    static ComboBox<LocalTime> timeBox(LocalTime value) {
+        var box = new ComboBox<LocalTime>();
+        for (var t = OPEN; !t.plusMinutes(BLOCKS[0]).isAfter(CLOSE); t = t.plusMinutes(15)) box.getItems().add(t);
+        box.setValue(value);
+        return box;
+    }
+
+    static ListCell<Integer> durationCell(LocalDateTime start) {
+        return new ListCell<>() {
+            @Override protected void updateItem(Integer m, boolean empty) {
+                super.updateItem(m, empty);
+                setText(empty || m == null ? ""
+                        : fmt(m) + (start == null ? "" : " (until " + start.plusMinutes(m).format(HM) + ")"));
+            }
+        };
+    }
+
     static String fmt(int minutes) {
         return minutes / 60 + ":" + String.format("%02d", minutes % 60);
     }
@@ -782,9 +839,19 @@ public class ClientApp extends Application {
                 + "\nCreated by: " + b.user();
         var a = new Alert(Alert.AlertType.NONE, details, ButtonType.CLOSE);
         a.setTitle("Reservation details");
-        if (admin) a.getButtonTypes().add(0, del);
+        var edit = new ButtonType("Edit", ButtonBar.ButtonData.OTHER);
+        var delSeries = new ButtonType("Cancel series", ButtonBar.ButtonData.OTHER);
+        if (admin) {
+            a.getButtonTypes().add(0, del);
+            if (b.series()) a.getButtonTypes().add(1, delSeries);
+            a.getButtonTypes().add(0, edit);
+        }
         themed(a);
-        a.showAndWait().filter(r -> r == del).ifPresent(r -> send("CANCEL\t" + b.id()));
+        a.showAndWait().ifPresent(r -> {
+            if (r == del) send("CANCEL\t" + b.id());
+            else if (r == delSeries) send("CANCELSERIES\t" + b.id());
+            else if (r == edit) bookingForm(b.start(), b);
+        });
     }
 
     // ---------- dialogs ----------
@@ -817,6 +884,39 @@ public class ClientApp extends Application {
         loginDlg = null;
     }
 
+    void showFreeRooms() {
+        var dlg = new Dialog<Void>();
+        dlg.setTitle("Free rooms");
+        var date = new DatePicker(anchor);
+        var time = timeBox(LocalTime.of(8, 0));
+        var length = new ComboBox<Integer>();
+        length.getItems().setAll(Arrays.stream(BLOCKS).boxed().toList());
+        length.setCellFactory(lv -> durationCell(null));
+        length.setButtonCell(durationCell(null));
+        length.setValue(BLOCKS[0]);
+        var seats = new Spinner<Integer>(1, 1000, 20);
+        seats.setEditable(true);
+        var list = new ListView<Room>();
+        list.setPlaceholder(new Label("No results"));
+        list.setPrefHeight(220);
+        var search = new Button("Search");
+        search.setOnAction(e -> {
+            if (date.getValue() == null) return;
+            list.getItems().clear();
+            list.setPlaceholder(new Label("No free rooms"));
+            send("FREE\t" + date.getValue().atTime(time.getValue()) + "\t" + length.getValue() + "\t" + seats.getValue());
+        });
+        var box = new VBox(8, new Label("Date:"), date, new Label("Start:"), time, new Label("Length:"), length,
+                new Label("Seats needed:"), seats, search, list);
+        box.setPadding(new Insets(12));
+        dlg.getDialogPane().setContent(box);
+        dlg.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
+        themed(dlg);
+        freeList = list;
+        dlg.showAndWait();
+        freeList = null;
+    }
+
     void showConfigure() {
         var dlg = new Dialog<Void>();
         dlg.setTitle("Configure");
@@ -842,12 +942,20 @@ public class ClientApp extends Application {
         // Tab 2: Class / Group
         var className = new TextField();
         className.setPromptText("Class / group name (e.g. INF-3B)");
+        var classSize = new TextField();
+        classSize.setPromptText("Number of students (0 = unknown)");
         var addClassBtn = new Button("Add class");
-        addClassBtn.setOnAction(e -> {
-            send("ADDCLASS\t" + className.getText().trim());
+        var sizeBtn = new Button("Set size of existing");
+        java.util.function.Consumer<String> sendClass = cmd -> {
+            String size = classSize.getText().isBlank() ? "0" : classSize.getText().trim();
+            send(cmd + "\t" + className.getText().trim() + "\t" + size);
             className.clear();
-        });
-        var classBox = new VBox(8, new Label("Class / group name:"), className, addClassBtn);
+            classSize.clear();
+        };
+        addClassBtn.setOnAction(e -> sendClass.accept("ADDCLASS"));
+        sizeBtn.setOnAction(e -> sendClass.accept("SETCLASSSIZE"));
+        var classBox = new VBox(8, new Label("Class / group name:"), className, new Label("Size:"), classSize,
+                new HBox(8, addClassBtn, sizeBtn));
         classBox.setPadding(new Insets(12));
         tabs.getTabs().add(new Tab("Class", classBox));
 
@@ -869,6 +977,18 @@ public class ClientApp extends Application {
                 addTeacherBtn);
         teacherBox.setPadding(new Insets(12));
         tabs.getTabs().add(new Tab("Teacher", teacherBox));
+
+        // Tab 4: User roles
+        var userName = new TextField();
+        userName.setPromptText("username");
+        var role = new ComboBox<String>();
+        role.getItems().setAll("user", "admin");
+        role.setValue("user");
+        var roleBtn = new Button("Set role");
+        roleBtn.setOnAction(e -> send("SETROLE\t" + userName.getText().trim() + "\t" + role.getValue()));
+        var userBox = new VBox(8, new Label("Username:"), userName, new Label("Role:"), role, roleBtn);
+        userBox.setPadding(new Insets(12));
+        tabs.getTabs().add(new Tab("Users", userBox));
 
         dlg.getDialogPane().setContent(tabs);
         dlg.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
