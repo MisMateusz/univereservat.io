@@ -102,6 +102,7 @@ public class ClientApp extends Application {
     BorderPane root;
     volatile PrintWriter out;
     String user;
+    String userRole;
     boolean admin;
     boolean dark = true;
     LocalDate anchor = normalize(LocalDate.now());
@@ -161,6 +162,8 @@ public class ClientApp extends Application {
         configureBtn.setOnAction(e -> showConfigure());
         configureBtn.setVisible(false);
         configureBtn.managedProperty().bind(configureBtn.visibleProperty());
+        status.setWrapText(true);
+        status.setMaxWidth(Double.MAX_VALUE);
 
         var freeBtn = new Button("Free rooms");
         freeBtn.setOnAction(e -> showFreeRooms());
@@ -242,6 +245,7 @@ public class ClientApp extends Application {
 
     void onConnected() {
         user = null;
+        userRole = null;
         admin = false;
         updateAuth();
         status.setText("");
@@ -250,6 +254,7 @@ public class ClientApp extends Application {
 
     void onDisconnected() {
         user = null;
+        userRole = null;
         admin = false;
         updateAuth();
         status.setText("Server unreachable (" + HOST + ":" + PORT + "), retrying...");
@@ -259,13 +264,14 @@ public class ClientApp extends Application {
         switch (f[0]) {
             case "CHANGED" -> refresh();
             case "LOGGED" -> {
-                admin = f[1].equals("admin");
+                userRole = f[1];
+                admin = userRole.equals("admin");
                 user = f[2];
                 updateAuth();
                 render();
                 if (loginDlg != null) loginDlg.close();
             }
-            case "LOGGEDOUT" -> { user = null; admin = false; updateAuth(); render(); }
+            case "LOGGEDOUT" -> { user = null; userRole = null; admin = false; updateAuth(); render(); }
             case "OK", "ERR" -> {
                 if (loginDlg != null) loginMsg.setText(f[1]);
                 else {
@@ -347,7 +353,7 @@ public class ClientApp extends Application {
     }
 
     void updateAuth() {
-        who.setText(user == null ? "" : user + (admin ? " (admin)" : ""));
+        who.setText(user == null ? "" : user + " (" + userRole + ")");
         auth.setText(user == null ? "Log in" : "Log out");
         configureBtn.setVisible(admin);
     }
@@ -862,15 +868,23 @@ public class ClientApp extends Application {
         name.setPromptText("username");
         var pass = new PasswordField();
         pass.setPromptText("password");
+        var accountType = new ComboBox<String>();
+        accountType.getItems().setAll("Student", "Teacher");
+        accountType.setValue("Student");
+        var accountTypeRow = new HBox(8, new Label("Register new account as:"), accountType);
         var msg = new Label();
+        msg.setWrapText(true);
+        msg.setMaxWidth(440);
         var login = new Button("Log in");
         var register = new Button("Register");
         login.setDefaultButton(true);
         login.setOnAction(e -> send("LOGIN\t" + name.getText() + "\t" + pass.getText()));
-        register.setOnAction(e -> send("REGISTER\t" + name.getText() + "\t" + pass.getText()));
-        var box = new VBox(8, name, pass, new HBox(8, login, register), msg);
+        register.setOnAction(e -> send("REGISTER\t" + name.getText() + "\t" + pass.getText() + "\t"
+                + accountType.getValue().toLowerCase(Locale.ROOT)));
+        var box = new VBox(8, name, pass, accountTypeRow, new HBox(8, login, register), msg);
         box.setPadding(new Insets(10));
         dlg.getDialogPane().setContent(box);
+        dlg.getDialogPane().setPrefWidth(480);
         dlg.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
         themed(dlg);
         loginDlg = dlg;
@@ -977,8 +991,8 @@ public class ClientApp extends Application {
         var userName = new TextField();
         userName.setPromptText("username");
         var role = new ComboBox<String>();
-        role.getItems().setAll("user", "admin");
-        role.setValue("user");
+        role.getItems().setAll("student", "teacher", "admin");
+        role.setValue("student");
         var roleBtn = new Button("Set role");
         roleBtn.setOnAction(e -> send("SETROLE\t" + userName.getText().trim() + "\t" + role.getValue()));
         var userBox = new VBox(8, new Label("Username:"), userName, new Label("Role:"), role, roleBtn);

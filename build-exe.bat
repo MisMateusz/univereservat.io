@@ -1,16 +1,17 @@
 @echo off
 rem ======================================================================================
-rem  Builds two Windows installers with a full setup wizard: RoomsServer and RoomsClient.
+rem  Builds Windows installers with a full setup wizard for the server panel and client.
 rem
-rem    build-exe.bat            -> dist\RoomsServer-1.0.exe and dist\RoomsClient-1.0.exe
+rem    build-exe.bat            -> two installers in dist\
 rem                                (wizard: welcome, licence, install folder, shortcuts, progress, finish)
-rem    build-exe.bat appimage   -> dist\RoomsServer\ and dist\RoomsClient\ (quick test build, no installer)
+rem    build-exe.bat appimage   -> server panel and client app images in dist\
 rem
 rem  Needs: JDK 21 (jpackage), Maven, and WiX Toolset 3.x on PATH (installers only; open a new terminal after installing it).
 rem  Files next to this script:  LICENSE.rtf   icons\server.ico   icons\client.ico
 rem ======================================================================================
 setlocal
-set VER=1.0
+set JAR_VER=1.0
+set APP_VER=1.2
 set VENDOR=Mateusz Mis and Wiktor Malec
 set LICENSE=LICENSE.rtf
 set ICON_SERVER=icons\server.ico
@@ -54,35 +55,34 @@ if /i "%TYPE%"=="exe" (
   set WIZ_C=--license-file "%LICENSE%" --win-dir-chooser --win-shortcut --win-shortcut-prompt --win-menu --win-menu-group "Rooms" --win-upgrade-uuid %UUID_CLIENT%
 )
 
-rem ---- build the two jars, then the two programs --------------------------------------
+rem ---- build the jars, then the panel and client programs ------------------------------
 call mvn -B -q clean package -Dmaven.test.skip=true
 if errorlevel 1 goto :err
 
 if exist build-in rmdir /s /q build-in
 if exist dist rmdir /s /q dist
 mkdir build-in\server build-in\client dist
-copy /y target\room-reservation-%VER%-server.jar build-in\server\ >nul
+copy /y target\room-reservation-%JAR_VER%-client.jar build-in\server\ >nul
 if errorlevel 1 goto :err
-copy /y target\room-reservation-%VER%-client.jar build-in\client\ >nul
+copy /y target\room-reservation-%JAR_VER%-client.jar build-in\client\ >nul
 if errorlevel 1 goto :err
 
-rem The server window stays open on purpose: it prints the generated first-start admin password.
-rem Configure the database with the DB_URL, DB_USER and DB_PASS environment variables.
-jpackage --type %TYPE% --name univereservat.server --app-version %VER% --vendor "%VENDOR%" --copyright "%VENDOR%" ^
-  --description "Rooms reservation server" ^
-  --input build-in\server --main-jar room-reservation-%VER%-server.jar --main-class uni.rooms.Server ^
-  --win-console %ICON_S% %WIZ_S% --dest dist
+rem The server app is the control panel; the backend runs in Docker Compose.
+jpackage --type %TYPE% --name univereservat.server --app-version %APP_VER% --vendor "%VENDOR%" --copyright "%VENDOR%" ^
+  --description "Room reservation Docker server control panel" ^
+  --input build-in\server --main-jar room-reservation-%JAR_VER%-client.jar --main-class uni.rooms.panel.ServerPanelLauncher ^
+  %ICON_S% %WIZ_S% --dest dist
 if errorlevel 1 goto :err
 
 rem The client finds the server through the ROOMS_HOST / ROOMS_PORT environment variables (default localhost:5555).
-jpackage --type %TYPE% --name univereservat.io --app-version %VER% --vendor "%VENDOR%" --copyright "%VENDOR%" ^
+jpackage --type %TYPE% --name univereservat.io --app-version %APP_VER% --vendor "%VENDOR%" --copyright "%VENDOR%" ^
   --description "Rooms reservation client" ^
-  --input build-in\client --main-jar room-reservation-%VER%-client.jar --main-class uni.rooms.Launcher ^
+  --input build-in\client --main-jar room-reservation-%JAR_VER%-client.jar --main-class uni.rooms.Launcher ^
   %ICON_C% %WIZ_C% --dest dist
 if errorlevel 1 goto :err
 
 echo.
-echo Done. Output is in the dist folder.
+echo Done. The server control panel and client are in the dist folder.
 exit /b 0
 
 :err
