@@ -10,7 +10,7 @@ CREATE TABLE users (
   id        INT UNSIGNED          NOT NULL AUTO_INCREMENT,
   username  VARCHAR(30)           NOT NULL,
   pass_hash VARCHAR(255)          NOT NULL,
-  role      ENUM('user', 'admin') NOT NULL DEFAULT 'user',
+  role      ENUM('student', 'teacher', 'admin') NOT NULL DEFAULT 'student',
   CONSTRAINT pk_users          PRIMARY KEY (id),
   CONSTRAINT uq_users_username UNIQUE (username),
   CONSTRAINT ck_users_username CHECK (CHAR_LENGTH(TRIM(username)) >= 3)
@@ -30,6 +30,7 @@ CREATE TABLE rooms (
 CREATE TABLE class_groups (
   id   INT UNSIGNED NOT NULL AUTO_INCREMENT,
   name VARCHAR(60)  NOT NULL,
+  size INT UNSIGNED NOT NULL DEFAULT 0,
   CONSTRAINT pk_class_groups      PRIMARY KEY (id),
   CONSTRAINT uq_class_groups_name UNIQUE (name),
   CONSTRAINT ck_class_groups_name CHECK (CHAR_LENGTH(TRIM(name)) >= 2)
@@ -63,6 +64,7 @@ CREATE TABLE bookings (
   subject_id     INT UNSIGNED NOT NULL,
   start_ts       DATETIME     NOT NULL,
   end_ts         DATETIME     NOT NULL,
+  series_id      CHAR(36)     NULL,
   CONSTRAINT pk_bookings             PRIMARY KEY (id),
   CONSTRAINT uq_bookings_room_start  UNIQUE (room_id, start_ts),
   CONSTRAINT fk_bookings_room        FOREIGN KEY (room_id) REFERENCES rooms (id)
@@ -80,15 +82,28 @@ CREATE TABLE bookings (
   KEY ix_bookings_room_time (room_id, start_ts, end_ts)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE event_outbox (
+  id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  event_id      CHAR(36)        NOT NULL,
+  aggregate_key VARCHAR(100)    NOT NULL,
+  event_type    VARCHAR(100)    NOT NULL,
+  payload       JSON            NOT NULL,
+  created_at    TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  published_at  TIMESTAMP       NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_event_outbox_id (event_id),
+  KEY ix_event_outbox_pending (published_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- =====================================================================================
 --  DANE PRZYKŁADOWE
 -- =====================================================================================
 INSERT INTO users (id, username, pass_hash, role) VALUES
-  (1, 'jan.kowalski',     SHA2('haslo1', 256), 'user'),
-  (2, 'anna.nowak',       SHA2('haslo2', 256), 'user'),
-  (3, 'piotr.zielinski',  SHA2('haslo3', 256), 'user'),
-  (4, 'maria.wisniewska', SHA2('haslo4', 256), 'user'),
-  (5, 'krzysztof.nowak',  SHA2('haslo5', 256), 'user');
+  (1, 'jan.kowalski',     'ixA5Eqx+1PDwBziAM3cC7g==:X16LE+K/5LKuHgJt25qvudT0iWdhRrI/IypmSXAwTQY=', 'teacher'),
+  (2, 'anna.nowak',       'Noy1KERqCzqix6QMDltz7g==:iMAnbjuVokywNfdRKSNcyg+BPmgXkFa/foQPcxCHW+Y=', 'teacher'),
+  (3, 'piotr.zielinski',  'J7J0G+Ud3IiCJhapR2ymMw==:hCniR6yKzy2gI/BsgCQys5IevUNrcID7ODfzQXtfJBo=', 'student'),
+  (4, 'maria.wisniewska', 'CI+nc623rGrbkBLP9BvT9A==:T6N7jY/07v6If3vYeyBasA9Kp4RAeUB+IUsYNeU1Lsw=', 'student'),
+  (5, 'krzysztof.nowak',  'HweHKqvBPIkIMibKhXG8wQ==:ZptKWqgwNGtkTjUlS09wlXSXPJB4iAUysxFlp4e7bYw=', 'student');
 
 INSERT INTO rooms (id, name, capacity) VALUES
   (1, '101', 60),

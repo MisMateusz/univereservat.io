@@ -1,0 +1,7 @@
+.env
+.git
+.idea
+target
+dist
+build-in
+*.iml

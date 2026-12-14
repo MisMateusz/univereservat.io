@@ -18,7 +18,7 @@ import javax.crypto.spec.PBEKeySpec;
 /**
  * Line protocol over TCP: fields are TAB-separated, list items inside a field are '|'-separated.
  * Client -> server:
- *   REGISTER u p | LOGIN u p | LOGOUT |
+ *   REGISTER u p [student|teacher] | LOGIN u p | LOGOUT |
  *   ROOMS | CLASSES | TEACHERS | LIST fromDate toDate |
  *   BOOK roomId startIso minutes subject classGroup teacherId repeatMode repeatCount |
  *   CANCEL id | CANCELSERIES id | EDIT id roomId startIso minutes subject classGroup teacherId |
@@ -30,7 +30,8 @@ import javax.crypto.spec.PBEKeySpec;
  *   FREEROOMS item... | CHANGED
  */
 public class Server {
-    static final int PORT = 5555;
+    static final int PORT = Integer.parseInt(System.getenv().getOrDefault("PORT", "5555"));
+    static final int HTTP_PORT = Integer.parseInt(System.getenv().getOrDefault("HTTP_PORT", "8081"));
     static final String DB_URL = System.getenv().getOrDefault("DB_URL", "jdbc:mysql://localhost:3306/uni_rooms");
     static final String DB_USER = System.getenv().getOrDefault("DB_USER", "root");
     static final String DB_PASS = System.getenv().getOrDefault("DB_PASS", "");
@@ -43,16 +44,102 @@ public class Server {
     static final List<Client> clients = new CopyOnWriteArrayList<>();
 
     public static void main(String[] args) throws Exception {
+        ensureSchemaCompatibility();
         ensureAdmin();
+        OutboxPublisher.startIfConfigured();
+        TimetableHttpApi.start(HTTP_PORT);
         ExecutorService pool = Executors.newCachedThreadPool();
         try (ServerSocket ss = new ServerSocket(PORT)) {
-            System.out.println("Listening on port " + PORT);
+            System.out.println("Timetable TCP service listening on port " + PORT);
             while (true) pool.execute(new Client(ss.accept()));
         }
     }
 
     static Connection db() throws SQLException {
         return DriverManager.getConnection(DB_URL, DB_USER, DB_PASS);
+    }
+
+    static void ensureSchemaCompatibility() throws SQLException {
+        try (var c = db(); var st = c.createStatement()) {
+            if (!columnExists(c, "class_groups", "size")) {
+                st.executeUpdate("ALTER TABLE class_groups ADD COLUMN size INT UNSIGNED NOT NULL DEFAULT 0");
+            }
+            if (!columnExists(c, "bookings", "series_id")) {
+                st.executeUpdate("ALTER TABLE bookings ADD COLUMN series_id CHAR(36) NULL");
+            }
+            ensureUserRoles(c, st);
+            st.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS event_outbox (
+                      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                      event_id CHAR(36) NOT NULL UNIQUE,
+                      aggregate_key VARCHAR(100) NOT NULL,
+                      event_type VARCHAR(100) NOT NULL,
+                      payload JSON NOT NULL,
+                      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                      published_at TIMESTAMP NULL,
+                      KEY ix_event_outbox_pending (published_at, id)
+                    ) ENGINE=InnoDB
+                    """);
+        }
+    }
+
+    private static void ensureUserRoles(Connection c, Statement st) throws SQLException {
+        String roleType;
+        try (var ps = c.prepareStatement("""
+                SELECT column_type FROM information_schema.columns
+                WHERE table_schema=DATABASE() AND table_name='users' AND column_name='role'
+                """);
+             var rs = ps.executeQuery()) {
+            if (!rs.next()) return;
+            roleType = rs.getString(1).toLowerCase(Locale.ROOT);
+        }
+
+        if (needsUserRoleMigration(roleType)) {
+            st.executeUpdate("ALTER TABLE users MODIFY role ENUM('user','student','teacher','admin') NOT NULL DEFAULT 'student'");
+            st.executeUpdate("UPDATE users SET role='student' WHERE role='user'");
+            st.executeUpdate("ALTER TABLE users MODIFY role ENUM('student','teacher','admin') NOT NULL DEFAULT 'student'");
+        }
+    }
+
+    static boolean needsUserRoleMigration(String roleType) {
+        String normalized = roleType.toLowerCase(Locale.ROOT);
+        return !normalized.contains("'student'")
+                || !normalized.contains("'teacher'")
+                || normalized.contains("'user'");
+    }
+
+    static boolean isRegistrableRole(String role) {
+        return "student".equals(role) || "teacher".equals(role);
+    }
+
+    private static boolean columnExists(Connection c, String table, String column) throws SQLException {
+        try (var ps = c.prepareStatement("""
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema=DATABASE() AND table_name=? AND column_name=?
+                """)) {
+            ps.setString(1, table);
+            ps.setString(2, column);
+            try (var rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    static void enqueueBookingEvent(Connection c, String eventType, int bookingId, int userId) throws SQLException {
+        String eventId = UUID.randomUUID().toString();
+        String payload = "{\"eventId\":\"" + eventId + "\",\"eventType\":\"" + eventType
+                + "\",\"eventVersion\":1,\"occurredAt\":\"" + Instant.now()
+                + "\",\"bookingId\":" + bookingId + ",\"userId\":" + userId + "}";
+        try (var ps = c.prepareStatement("""
+                INSERT INTO event_outbox(event_id, aggregate_key, event_type, payload)
+                VALUES(?,?,?,?)
+                """)) {
+            ps.setString(1, eventId);
+            ps.setString(2, Integer.toString(bookingId));
+            ps.setString(3, eventType);
+            ps.setString(4, payload);
+            ps.executeUpdate();
+        }
     }
 
     static void ensureAdmin() throws Exception {
@@ -157,6 +244,7 @@ public class Server {
         PrintWriter out;
         volatile int userId;
         volatile boolean admin;
+        volatile String role;
 
         Client(Socket s) { sock = s; }
 
@@ -189,11 +277,12 @@ public class Server {
                 case "CLASSES" -> classes();
                 case "TEACHERS" -> teachers();
                 case "LIST" -> list(LocalDate.parse(f[1]), LocalDate.parse(f[2]));
-                case "REGISTER" -> register(f[1], f[2]);
+                case "REGISTER" -> register(f[1], f[2], f.length > 3 ? f[3] : "student");
                 case "LOGIN" -> login(f[1], f[2]);
                 case "LOGOUT" -> {
                     userId = 0;
                     admin = false;
+                    role = null;
                     send("LOGGEDOUT");
                 }
                 case "BOOK" -> {
@@ -229,14 +318,19 @@ public class Server {
             return userId != 0;
         }
 
-        void register(String u, String p) throws SQLException, GeneralSecurityException {
+        void register(String u, String p, String role) throws SQLException, GeneralSecurityException {
             if (!u.matches("[A-Za-z0-9_.]{3,30}") || p.length() < 6 || p.length() > 100) {
                 send("ERR", "Username: 3-30 letters/digits/_/.  Password: 6-100 characters");
                 return;
             }
-            try (var c = db(); var ps = c.prepareStatement("INSERT INTO users(username,pass_hash,role) VALUES(?,?,'user')")) {
+            if (!isRegistrableRole(role)) {
+                send("ERR", "Choose student or teacher for the new account");
+                return;
+            }
+            try (var c = db(); var ps = c.prepareStatement("INSERT INTO users(username,pass_hash,role) VALUES(?,?,?)")) {
                 ps.setString(1, u);
                 ps.setString(2, hash(p));
+                ps.setString(3, role);
                 ps.executeUpdate();
                 send("OK", "Registered, you can log in now");
             } catch (SQLIntegrityConstraintViolationException e) {
@@ -253,9 +347,10 @@ public class Server {
                     return;
                 }
                 userId = rs.getInt(1);
-                admin = rs.getString(3).equals("admin");
+                role = rs.getString(3);
+                admin = role.equals("admin");
             }
-            send("LOGGED", admin ? "admin" : "user", u);
+            send("LOGGED", role, u);
         }
 
         void rooms() throws SQLException {
@@ -448,7 +543,7 @@ public class Server {
                             }
                             try (var ps = c.prepareStatement(
                                     "INSERT INTO bookings(room_id,user_id,teacher_id,class_group_id,subject_id,start_ts,end_ts,series_id) "
-                                            + "VALUES(?,?,?,?,?,?,?,?)")) {
+                                            + "VALUES(?,?,?,?,?,?,?,?)", Statement.RETURN_GENERATED_KEYS)) {
                                 ps.setInt(1, roomId);
                                 ps.setInt(2, userId);
                                 ps.setInt(3, teacherId);
@@ -458,6 +553,10 @@ public class Server {
                                 ps.setObject(7, e);
                                 ps.setString(8, seriesId);
                                 ps.executeUpdate();
+                                try (var keys = ps.getGeneratedKeys()) {
+                                    if (!keys.next()) throw new SQLException("Booking insert returned no ID");
+                                    enqueueBookingEvent(c, "BookingCreated", keys.getInt(1), userId);
+                                }
                             } catch (SQLIntegrityConstraintViolationException ex) {
                                 c.rollback();
                                 send("ERR", "Invalid room, teacher, class/group, or subject selected");
@@ -492,11 +591,32 @@ public class Server {
                 send("ERR", "Only admins can cancel reservations");
                 return;
             }
-            try (var c = db(); var ps = c.prepareStatement("DELETE FROM bookings WHERE id=?")) {
-                ps.setInt(1, id);
-                if (ps.executeUpdate() == 0) {
-                    send("ERR", "Reservation no longer exists");
-                    return;
+            try (var c = db()) {
+                c.setAutoCommit(false);
+                try {
+                    int ownerId;
+                    try (var ps = c.prepareStatement("SELECT user_id FROM bookings WHERE id=?")) {
+                        ps.setInt(1, id);
+                        try (var rs = ps.executeQuery()) {
+                            if (!rs.next()) {
+                                c.rollback();
+                                send("ERR", "Reservation no longer exists");
+                                return;
+                            }
+                            ownerId = rs.getInt(1);
+                        }
+                    }
+                    try (var ps = c.prepareStatement("DELETE FROM bookings WHERE id=?")) {
+                        ps.setInt(1, id);
+                        ps.executeUpdate();
+                    }
+                    enqueueBookingEvent(c, "BookingCancelled", id, ownerId);
+                    c.commit();
+                } catch (SQLException ex) {
+                    c.rollback();
+                    throw ex;
+                } finally {
+                    c.setAutoCommit(true);
                 }
             }
             send("OK", "Cancelled");
@@ -524,6 +644,18 @@ public class Server {
                         String problem = capacityProblem(c, roomId, groupId);
                         if (problem == null) problem = conflict(c, id, roomId, teacherId, groupId, start, end);
                         if (problem != null) { c.rollback(); send("ERR", problem); return; }
+                        int ownerId;
+                        try (var ps = c.prepareStatement("SELECT user_id FROM bookings WHERE id=?")) {
+                            ps.setInt(1, id);
+                            try (var rs = ps.executeQuery()) {
+                                if (!rs.next()) {
+                                    c.rollback();
+                                    send("ERR", "Reservation no longer exists");
+                                    return;
+                                }
+                                ownerId = rs.getInt(1);
+                            }
+                        }
                         try (var ps = c.prepareStatement("UPDATE bookings SET room_id=?, teacher_id=?, "
                                 + "class_group_id=?, subject_id=?, start_ts=?, end_ts=? WHERE id=?")) {
                             ps.setInt(1, roomId);
@@ -539,6 +671,7 @@ public class Server {
                                 return;
                             }
                         }
+                        enqueueBookingEvent(c, "BookingRescheduled", id, ownerId);
                         c.commit();
                     } catch (SQLIntegrityConstraintViolationException ex) {
                         c.rollback();
@@ -560,17 +693,39 @@ public class Server {
             String series = null;
             int removed = 0;
             try (var c = db()) {
-                try (var ps = c.prepareStatement("SELECT series_id FROM bookings WHERE id=?")) {
-                    ps.setInt(1, id);
-                    var rs = ps.executeQuery();
-                    if (rs.next()) series = rs.getString(1);
-                }
-                if (series != null) {
-                    try (var ps = c.prepareStatement("DELETE FROM bookings WHERE series_id=? AND start_ts>?")) {
-                        ps.setString(1, series);
-                        ps.setObject(2, LocalDateTime.now());
-                        removed = ps.executeUpdate();
+                c.setAutoCommit(false);
+                try {
+                    try (var ps = c.prepareStatement("SELECT series_id FROM bookings WHERE id=?")) {
+                        ps.setInt(1, id);
+                        try (var rs = ps.executeQuery()) {
+                            if (rs.next()) series = rs.getString(1);
+                        }
                     }
+                    if (series != null) {
+                        List<int[]> future = new ArrayList<>();
+                        try (var ps = c.prepareStatement(
+                                "SELECT id,user_id FROM bookings WHERE series_id=? AND start_ts>?")) {
+                            ps.setString(1, series);
+                            ps.setObject(2, LocalDateTime.now());
+                            try (var rs = ps.executeQuery()) {
+                                while (rs.next()) future.add(new int[] { rs.getInt(1), rs.getInt(2) });
+                            }
+                        }
+                        for (int[] booking : future) {
+                            enqueueBookingEvent(c, "BookingCancelled", booking[0], booking[1]);
+                        }
+                        try (var ps = c.prepareStatement("DELETE FROM bookings WHERE series_id=? AND start_ts>?")) {
+                            ps.setString(1, series);
+                            ps.setObject(2, LocalDateTime.now());
+                            removed = ps.executeUpdate();
+                        }
+                    }
+                    c.commit();
+                } catch (SQLException ex) {
+                    c.rollback();
+                    throw ex;
+                } finally {
+                    c.setAutoCommit(true);
                 }
             }
             if (removed == 0) { send("ERR", "No future reservations in this series"); return; }
@@ -596,7 +751,7 @@ public class Server {
 
         void setRole(String username, String role) throws SQLException {
             if (!admin) { send("ERR", "Admins only"); return; }
-            if (!role.equals("admin") && !role.equals("user")) { send("ERR", "Unknown role"); return; }
+            if (!Set.of("student", "teacher", "admin").contains(role)) { send("ERR", "Unknown role"); return; }
             int target;
             try (var c = db()) {
                 try (var ps = c.prepareStatement("SELECT id FROM users WHERE username=?")) {
@@ -615,6 +770,7 @@ public class Server {
             // apply to sessions that are already logged in
             for (Client other : clients) {
                 if (other.userId == target) {
+                    other.role = role;
                     other.admin = role.equals("admin");
                     other.send("LOGGED", role, username);
                 }
