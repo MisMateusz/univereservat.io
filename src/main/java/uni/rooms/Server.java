@@ -18,12 +18,13 @@ import javax.crypto.spec.PBEKeySpec;
 /**
  * Line protocol over TCP: fields are TAB-separated, list items inside a field are '|'-separated.
  * Client -> server:
- *   REGISTER u p [student|teacher] | LOGIN u p | LOGOUT |
+ *   REGISTER | CREATE_TEACHER username password | LOGIN u p | CHANGE_PASSWORD newPassword | LOGOUT |
  *   ROOMS | CLASSES | TEACHERS | LIST fromDate toDate |
  *   BOOK roomId startIso minutes subject classGroup teacherId repeatMode repeatCount |
  *   CANCEL id | CANCELSERIES id | EDIT id roomId startIso minutes subject classGroup teacherId |
  *   FREE startIso minutes seats | SETROLE username role |
  *   ADDROOM name seats | ADDCLASS name size | SETCLASSSIZE name size | ADDTEACHER fullName
+ *   CAMPUS_UPDATES | RECENT_NOTIFICATIONS | ADDUPDATE kind titleBase64 bodyBase64 eventAtBase64 | DELETEUPDATE id
  * Server -> client:
  *   OK msg | ERR msg | LOGGED role username | LOGGEDOUT |
  *   ROOMS item... | CLASSES item... | TEACHERS item... | BOOKINGS item... |
@@ -47,6 +48,7 @@ public class Server {
         ensureSchemaCompatibility();
         ensureAdmin();
         OutboxPublisher.startIfConfigured();
+        EnrollmentConsumer.startIfConfigured();
         TimetableHttpApi.start(HTTP_PORT);
         ExecutorService pool = Executors.newCachedThreadPool();
         try (ServerSocket ss = new ServerSocket(PORT)) {
@@ -68,6 +70,20 @@ public class Server {
                 st.executeUpdate("ALTER TABLE bookings ADD COLUMN series_id CHAR(36) NULL");
             }
             ensureUserRoles(c, st);
+            if (!columnExists(c, "users", "must_change_password")) {
+                st.executeUpdate("ALTER TABLE users ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT FALSE");
+            }
+            if (!columnExists(c, "users", "email")) {
+                st.executeUpdate("ALTER TABLE users ADD COLUMN email VARCHAR(254) NULL");
+            }
+            if (usernameLength(c) < 254) st.executeUpdate("ALTER TABLE users MODIFY username VARCHAR(254) NOT NULL");
+            if (!columnExists(c, "users", "recruitment_application_id")) {
+                st.executeUpdate("ALTER TABLE users ADD COLUMN recruitment_application_id VARCHAR(64) NULL");
+                st.executeUpdate("ALTER TABLE users ADD UNIQUE KEY uq_users_recruitment_application (recruitment_application_id)");
+            }
+            if (!indexExists(c, "users", "uq_users_email")) {
+                st.executeUpdate("ALTER TABLE users ADD UNIQUE KEY uq_users_email (email)");
+            }
             st.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS event_outbox (
                       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -79,6 +95,17 @@ public class Server {
                       published_at TIMESTAMP NULL,
                       KEY ix_event_outbox_pending (published_at, id)
                     ) ENGINE=InnoDB
+                    """);
+            st.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS campus_updates (
+                      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                      kind ENUM('notice','event') NOT NULL,
+                      title VARCHAR(150) NOT NULL,
+                      body VARCHAR(2000) NOT NULL,
+                      event_at DATETIME NULL,
+                      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                      KEY ix_campus_updates_event_at (kind,event_at,created_at)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                     """);
         }
     }
@@ -108,10 +135,6 @@ public class Server {
                 || normalized.contains("'user'");
     }
 
-    static boolean isRegistrableRole(String role) {
-        return "student".equals(role) || "teacher".equals(role);
-    }
-
     private static boolean columnExists(Connection c, String table, String column) throws SQLException {
         try (var ps = c.prepareStatement("""
                 SELECT 1 FROM information_schema.columns
@@ -119,6 +142,29 @@ public class Server {
                 """)) {
             ps.setString(1, table);
             ps.setString(2, column);
+            try (var rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    private static int usernameLength(Connection c) throws SQLException {
+        try (var ps = c.prepareStatement("""
+                SELECT character_maximum_length FROM information_schema.columns
+                WHERE table_schema=DATABASE() AND table_name='users' AND column_name='username'
+                """);
+             var rs = ps.executeQuery()) {
+            return rs.next() ? rs.getInt(1) : 0;
+        }
+    }
+
+    private static boolean indexExists(Connection c, String table, String index) throws SQLException {
+        try (var ps = c.prepareStatement("""
+                SELECT 1 FROM information_schema.statistics
+                WHERE table_schema=DATABASE() AND table_name=? AND index_name=? LIMIT 1
+                """)) {
+            ps.setString(1, table);
+            ps.setString(2, index);
             try (var rs = ps.executeQuery()) {
                 return rs.next();
             }
@@ -143,15 +189,89 @@ public class Server {
     }
 
     static void ensureAdmin() throws Exception {
-        try (var c = db(); var st = c.createStatement();
-             var rs = st.executeQuery("SELECT 1 FROM users WHERE role='admin' LIMIT 1")) {
-            if (rs.next()) return;
-            String pw = UUID.randomUUID().toString().substring(0, 12);
-            try (var ps = c.prepareStatement("INSERT INTO users(username,pass_hash,role) VALUES('admin',?,'admin')")) {
-                ps.setString(1, hash(pw));
-                ps.executeUpdate();
+        String configuredPassword = System.getenv().getOrDefault("TIMETABLE_ADMIN_PASSWORD", "");
+        if (!configuredPassword.isEmpty()
+                && (configuredPassword.length() < 12 || configuredPassword.length() > 100
+                || configuredPassword.contains("\t") || configuredPassword.contains("\r")
+                || configuredPassword.contains("\n"))) {
+            throw new IllegalStateException("TIMETABLE_ADMIN_PASSWORD must be 12-100 characters without line breaks.");
+        }
+
+        try (var c = db(); var st = c.createStatement()) {
+            st.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS server_settings(
+                      setting_key VARCHAR(100) NOT NULL PRIMARY KEY,
+                      setting_value VARCHAR(255) NOT NULL
+                    ) ENGINE=InnoDB
+                    """);
+
+            int adminId = 0;
+            String adminUsername = "";
+            try (var adminStmt = c.createStatement();
+                 var rs = adminStmt.executeQuery("SELECT id,username FROM users WHERE role='admin' ORDER BY id LIMIT 1")) {
+                if (rs.next()) {
+                    adminId = rs.getInt(1);
+                    adminUsername = rs.getString(2);
+                }
             }
-            System.out.println("Created admin account -> username: admin  password: " + pw);
+            boolean initialized;
+            try (var ps = c.prepareStatement(
+                    "SELECT 1 FROM server_settings WHERE setting_key='admin-password-initialized'");
+                 var rs = ps.executeQuery()) {
+                initialized = rs.next();
+            }
+
+            if (!configuredPassword.isEmpty()) {
+                if (adminId == 0) {
+                    adminUsername = "admin";
+                    try (var ps = c.prepareStatement(
+                            "INSERT INTO users(username,pass_hash,role) VALUES(?,?,'admin')")) {
+                        ps.setString(1, adminUsername);
+                        ps.setString(2, hash(configuredPassword));
+                        ps.executeUpdate();
+                    }
+                } else {
+                    try (var ps = c.prepareStatement("UPDATE users SET pass_hash=? WHERE id=?")) {
+                        ps.setString(1, hash(configuredPassword));
+                        ps.setInt(2, adminId);
+                        ps.executeUpdate();
+                    }
+                }
+                markAdminPasswordInitialized(c);
+                System.out.println("Synchronized admin password from TIMETABLE_ADMIN_PASSWORD.");
+                return;
+            }
+
+            if (adminId != 0 && initialized) return;
+
+            String pw = UUID.randomUUID().toString().substring(0, 12);
+            if (adminId == 0) {
+                adminUsername = "admin";
+                try (var ps = c.prepareStatement(
+                        "INSERT INTO users(username,pass_hash,role) VALUES(?,?,'admin')")) {
+                    ps.setString(1, adminUsername);
+                    ps.setString(2, hash(pw));
+                    ps.executeUpdate();
+                }
+            } else {
+                try (var ps = c.prepareStatement("UPDATE users SET pass_hash=? WHERE id=?")) {
+                    ps.setString(1, hash(pw));
+                    ps.setInt(2, adminId);
+                    ps.executeUpdate();
+                }
+            }
+            markAdminPasswordInitialized(c);
+            System.out.println("Created admin account -> username: " + adminUsername + "  password: " + pw);
+        }
+    }
+
+    private static void markAdminPasswordInitialized(Connection c) throws SQLException {
+        try (var ps = c.prepareStatement("""
+                INSERT INTO server_settings(setting_key,setting_value)
+                VALUES('admin-password-initialized','true')
+                ON DUPLICATE KEY UPDATE setting_value='true'
+                """)) {
+            ps.executeUpdate();
         }
     }
 
@@ -244,6 +364,7 @@ public class Server {
         PrintWriter out;
         volatile int userId;
         volatile boolean admin;
+        volatile boolean mustChangePassword;
         volatile String role;
 
         Client(Socket s) { sock = s; }
@@ -272,16 +393,28 @@ public class Server {
         }
 
         void handle(String[] f) throws SQLException, GeneralSecurityException {
+            if (mustChangePassword && !Set.of("CHANGE_PASSWORD", "LOGOUT", "CAMPUS_UPDATES",
+                    "RECENT_NOTIFICATIONS").contains(f[0])) {
+                send("ERR", "Change your temporary password before using the timetable");
+                return;
+            }
             switch (f[0]) {
                 case "ROOMS" -> rooms();
                 case "CLASSES" -> classes();
                 case "TEACHERS" -> teachers();
                 case "LIST" -> list(LocalDate.parse(f[1]), LocalDate.parse(f[2]));
-                case "REGISTER" -> register(f[1], f[2], f.length > 3 ? f[3] : "student");
+                case "CAMPUS_UPDATES" -> campusUpdates();
+                case "RECENT_NOTIFICATIONS" -> recentNotifications();
+                case "ADDUPDATE" -> { if (loggedIn()) addCampusUpdate(f[1], f[2], f[3], f[4]); }
+                case "DELETEUPDATE" -> { if (loggedIn()) deleteCampusUpdate(Long.parseLong(f[1])); }
+                case "REGISTER" -> send("ERR", "Registration is disabled. Contact a university administrator.");
+                case "CREATE_TEACHER" -> { if (loggedIn()) createTeacherAccount(f[1], f[2]); }
                 case "LOGIN" -> login(f[1], f[2]);
+                case "CHANGE_PASSWORD" -> changePassword(f[1]);
                 case "LOGOUT" -> {
                     userId = 0;
                     admin = false;
+                    mustChangePassword = false;
                     role = null;
                     send("LOGGEDOUT");
                 }
@@ -318,28 +451,26 @@ public class Server {
             return userId != 0;
         }
 
-        void register(String u, String p, String role) throws SQLException, GeneralSecurityException {
-            if (!u.matches("[A-Za-z0-9_.]{3,30}") || p.length() < 6 || p.length() > 100) {
-                send("ERR", "Username: 3-30 letters/digits/_/.  Password: 6-100 characters");
+        void createTeacherAccount(String username, String password) throws SQLException, GeneralSecurityException {
+            if (!admin) { send("ERR", "Admins only"); return; }
+            if (!username.matches("[A-Za-z0-9_.@-]{3,254}") || password.length() < 12 || password.length() > 100) {
+                send("ERR", "Use a valid username and a password of 12-100 characters");
                 return;
             }
-            if (!isRegistrableRole(role)) {
-                send("ERR", "Choose student or teacher for the new account");
-                return;
-            }
-            try (var c = db(); var ps = c.prepareStatement("INSERT INTO users(username,pass_hash,role) VALUES(?,?,?)")) {
-                ps.setString(1, u);
-                ps.setString(2, hash(p));
-                ps.setString(3, role);
+            try (var c = db(); var ps = c.prepareStatement(
+                    "INSERT INTO users(username,pass_hash,role) VALUES(?,?,'teacher')")) {
+                ps.setString(1, username);
+                ps.setString(2, hash(password));
                 ps.executeUpdate();
-                send("OK", "Registered, you can log in now");
+                send("OK", "Teacher account created");
             } catch (SQLIntegrityConstraintViolationException e) {
                 send("ERR", "Username already taken");
             }
         }
 
         void login(String u, String p) throws SQLException, GeneralSecurityException {
-            try (var c = db(); var ps = c.prepareStatement("SELECT id,pass_hash,role FROM users WHERE username=?")) {
+            try (var c = db(); var ps = c.prepareStatement(
+                    "SELECT id,pass_hash,role,must_change_password FROM users WHERE username=?")) {
                 ps.setString(1, u);
                 var rs = ps.executeQuery();
                 if (!rs.next() || !check(p, rs.getString(2))) {
@@ -349,8 +480,26 @@ public class Server {
                 userId = rs.getInt(1);
                 role = rs.getString(3);
                 admin = role.equals("admin");
+                mustChangePassword = rs.getBoolean(4);
             }
-            send("LOGGED", role, u);
+            send("LOGGED", role, u, mustChangePassword ? "1" : "0");
+        }
+
+        void changePassword(String newPassword) throws SQLException, GeneralSecurityException {
+            if (userId == 0) { send("ERR", "Log in first"); return; }
+            if (newPassword.length() < 12 || newPassword.length() > 100
+                    || newPassword.contains("\t") || newPassword.contains("\r") || newPassword.contains("\n")) {
+                send("ERR", "Password must be 12-100 characters and cannot contain line breaks");
+                return;
+            }
+            try (var c = db(); var ps = c.prepareStatement(
+                    "UPDATE users SET pass_hash=?,must_change_password=FALSE WHERE id=?")) {
+                ps.setString(1, hash(newPassword));
+                ps.setInt(2, userId);
+                ps.executeUpdate();
+            }
+            mustChangePassword = false;
+            send("PASSWORD_CHANGED");
         }
 
         void rooms() throws SQLException {
@@ -375,6 +524,104 @@ public class Server {
                 while (rs.next()) r.add(rs.getInt(1) + "|" + rs.getString(2));
                 send(r.toArray(new String[0]));
             }
+        }
+
+        void campusUpdates() throws SQLException {
+                try (var c = db(); var ps = c.prepareStatement("""
+                        SELECT id,kind,title,body,event_at FROM campus_updates
+                        WHERE kind='notice' OR event_at>=?
+                        ORDER BY CASE WHEN kind='notice' THEN 0 ELSE 1 END,
+                                 CASE WHEN kind='event' THEN event_at END,
+                                 CASE WHEN kind='notice' THEN created_at END DESC
+                        LIMIT 40
+                        """)) {
+                    ps.setObject(1, LocalDateTime.now());
+                    try (var rs = ps.executeQuery()) {
+                        List<String> rows = new ArrayList<>(List.of("CAMPUS_UPDATES"));
+                        while (rs.next()) {
+                            LocalDateTime eventAt = rs.getObject(5, LocalDateTime.class);
+                            rows.add(rs.getLong(1) + "|" + rs.getString(2) + "|"
+                                    + encodeField(rs.getString(3)) + "|" + encodeField(rs.getString(4)) + "|"
+                                    + encodeField(eventAt == null ? "" : eventAt.toString()));
+                        }
+                        send(rows.toArray(new String[0]));
+                }
+                }
+            }
+
+        void recentNotifications() throws SQLException {
+                try (var c = db(); var ps = c.prepareStatement("""
+                        SELECT event_type,created_at FROM event_outbox
+                        ORDER BY created_at DESC,id DESC LIMIT 8
+                        """);
+                     var rs = ps.executeQuery()) {
+                    List<String> rows = new ArrayList<>(List.of("RECENT_NOTIFICATIONS"));
+                    while (rs.next()) rows.add(rs.getString(1) + "|" + rs.getString(2));
+                    send(rows.toArray(new String[0]));
+            }
+            }
+
+        void addCampusUpdate(String kind, String titleEncoded, String bodyEncoded, String eventAtEncoded)
+                    throws SQLException {
+                if (!admin) { send("ERR", "Admins only"); return; }
+                String title = decodeField(titleEncoded);
+                String body = decodeField(bodyEncoded);
+                String eventAtText = decodeField(eventAtEncoded);
+                if (!Set.of("notice", "event").contains(kind)
+                        || title.isBlank() || title.length() > 150
+                        || body.isBlank() || body.length() > 2000
+                        || containsUnsupportedControl(title) || title.contains("\n") || title.contains("\r") || title.contains("\t")
+                        || containsUnsupportedControl(body)) {
+                    send("ERR", "Enter a title (up to 150 characters) and message (up to 2000 characters)");
+                    return;
+            }
+                LocalDateTime eventAt = null;
+                if (kind.equals("event")) {
+                    try {
+                        eventAt = LocalDateTime.parse(eventAtText);
+                        if (!eventAt.isAfter(LocalDateTime.now())) throw new DateTimeException("Event must be in the future");
+                    } catch (DateTimeException e) {
+                        send("ERR", "Events need a future date and time");
+                        return;
+                    }
+                } else if (!eventAtText.isBlank()) {
+                    send("ERR", "Notices do not have an event date");
+                    return;
+                }
+                try (var c = db(); var ps = c.prepareStatement(
+                        "INSERT INTO campus_updates(kind,title,body,event_at) VALUES(?,?,?,?)")) {
+                    ps.setString(1, kind);
+                    ps.setString(2, title.trim());
+                    ps.setString(3, body.trim());
+                    if (eventAt == null) ps.setNull(4, Types.TIMESTAMP);
+                    else ps.setObject(4, eventAt);
+                    ps.executeUpdate();
+                }
+                send("OK", kind.equals("event") ? "Campus event published" : "Notice published");
+                broadcast();
+            }
+
+        void deleteCampusUpdate(long id) throws SQLException {
+                if (!admin) { send("ERR", "Admins only"); return; }
+                if (id <= 0) { send("ERR", "Invalid update"); return; }
+                try (var c = db(); var ps = c.prepareStatement("DELETE FROM campus_updates WHERE id=?")) {
+                    ps.setLong(1, id);
+                    if (ps.executeUpdate() == 0) { send("ERR", "Update not found"); return; }
+            }
+                send("OK", "Campus update removed");
+                broadcast();
+            }
+
+        private static String encodeField(String value) {
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(value.getBytes(UTF_8));
+        }
+
+        private static String decodeField(String value) {
+            return new String(Base64.getUrlDecoder().decode(value), UTF_8);
+        }
+
+        private static boolean containsUnsupportedControl(String value) {
+            return value.chars().anyMatch(ch -> Character.isISOControl(ch) && ch != '\n' && ch != '\r' && ch != '\t');
         }
 
         void list(LocalDate from, LocalDate to) throws SQLException {
@@ -772,7 +1019,7 @@ public class Server {
                 if (other.userId == target) {
                     other.role = role;
                     other.admin = role.equals("admin");
-                    other.send("LOGGED", role, username);
+                    other.send("LOGGED", role, username, other.mustChangePassword ? "1" : "0");
                 }
             }
             send("OK", "Role changed");

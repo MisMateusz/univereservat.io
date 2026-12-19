@@ -11,7 +11,7 @@ rem  Files next to this script:  LICENSE.rtf   icons\server.ico   icons\client.i
 rem ======================================================================================
 setlocal
 set JAR_VER=1.0
-set APP_VER=1.2
+set APP_VER=1.5.1
 set VENDOR=Mateusz Mis and Wiktor Malec
 set LICENSE=LICENSE.rtf
 set ICON_SERVER=icons\server.ico

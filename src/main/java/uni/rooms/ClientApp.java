@@ -81,6 +81,26 @@ public class ClientApp extends Application {
         }
     }
 
+    record CampusUpdate(long id, String kind, String title, String body, LocalDateTime eventAt) {
+        static CampusUpdate parse(String row) {
+            String[] fields = row.split("\\|", -1);
+            return new CampusUpdate(Long.parseLong(fields[0]), fields[1], decodeField(fields[2]),
+                    decodeField(fields[3]), fields[4].isEmpty() ? null : LocalDateTime.parse(decodeField(fields[4])));
+        }
+
+        String displayText() {
+            return (kind.equals("event") ? eventAt.format(DateTimeFormatter.ofPattern("d MMM yyyy, H:mm")) + " · " : "")
+                    + title;
+        }
+    }
+
+    record RecentNotification(String kind, LocalDateTime createdAt) {
+        static RecentNotification parse(String row) {
+            String[] fields = row.split("\\|", -1);
+            return new RecentNotification(fields[0], LocalDateTime.parse(fields[1].replace(' ', 'T')));
+        }
+    }
+
     static final LocalTime OPEN = LocalTime.of(7, 30), CLOSE = LocalTime.of(21, 15);
     static final int[] BLOCKS = {90, 135, 180}; // 1:30, 2:15, 3:00
     static final int PX = 14; // pixels per 15-minute slot (56 px per hour)
@@ -89,6 +109,7 @@ public class ClientApp extends Application {
 
     static final String HOST = System.getenv().getOrDefault("ROOMS_HOST", "localhost");
     static final int PORT = Integer.parseInt(System.getenv().getOrDefault("ROOMS_PORT", "5555"));
+    static final String RECRUITMENT_URL = System.getenv().getOrDefault("RECRUITMENT_URL", "http://localhost:8082");
 
     static final DateTimeFormatter HM = DateTimeFormatter.ofPattern("H:mm", Locale.ENGLISH);
     static final DateTimeFormatter HEAD = DateTimeFormatter.ofPattern("EEE d", Locale.ENGLISH);
@@ -97,6 +118,7 @@ public class ClientApp extends Application {
     static final DateTimeFormatter D_M_Y = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH);
     static final DateTimeFormatter LONG_DAY = DateTimeFormatter.ofPattern("EEEE, d MMM yyyy", Locale.ENGLISH);
     static final DateTimeFormatter MONTH = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ENGLISH);
+    static final DateTimeFormatter UPDATE_DATE = DateTimeFormatter.ofPattern("d MMM yyyy, H:mm", Locale.ENGLISH);
 
     Stage stage;
     BorderPane root;
@@ -112,9 +134,14 @@ public class ClientApp extends Application {
     List<ClassGroup> classGroups = List.of();
     List<Teacher> teachers = List.of();
     List<Booking> bookings = List.of();
+    List<CampusUpdate> campusUpdates = List.of();
+    List<RecentNotification> recentNotifications = List.of();
+    String activeView = "HOME";
 
     Dialog<Void> loginDlg;
     Label loginMsg;
+    Dialog<Void> passwordChangeDlg;
+    Label passwordChangeMsg;
     ListView<Room> freeList; // non-null while the free-room dialog is open
 
     final ToggleGroup viewGroup = new ToggleGroup();
@@ -124,6 +151,9 @@ public class ClientApp extends Application {
     final Button auth = new Button("Log in"), configureBtn = new Button("Configure");
     final ToggleButton themeSwitch = new ToggleButton("Dark");
     final ScrollPane center = new ScrollPane();
+    final StackPane contentHolder = new StackPane();
+    VBox calendarPage;
+    ListView<CampusUpdate> updatesList;
 
     public static void main(String[] args) { launch(args); }
 
@@ -188,8 +218,26 @@ public class ClientApp extends Application {
         status.getStyleClass().add("status");
         center.setFitToWidth(true);
 
-        root = new BorderPane(center);
-        root.setTop(bar);
+        var homeButton = new Button("Home");
+        var timetableButton = new Button("Timetable");
+        var recruitmentButton = new Button("Recruit");
+        var schoolRegisterButton = new Button("School register");
+        schoolRegisterButton.setDisable(true);
+        schoolRegisterButton.setTooltip(new Tooltip("Coming soon"));
+        homeButton.setOnAction(e -> showLanding());
+        timetableButton.setOnAction(e -> showTimetable());
+        recruitmentButton.setOnAction(e -> getHostServices().showDocument(RECRUITMENT_URL));
+        var navSpacer = new Region();
+        HBox.setHgrow(navSpacer, Priority.ALWAYS);
+        var navBar = new HBox(10, homeButton, timetableButton, recruitmentButton, schoolRegisterButton, navSpacer);
+        navBar.setAlignment(Pos.CENTER_LEFT);
+        navBar.setPadding(new Insets(10, 14, 10, 14));
+        navBar.getStyleClass().add("service-nav");
+        calendarPage = new VBox(bar, center);
+        VBox.setVgrow(center, Priority.ALWAYS);
+
+        root = new BorderPane(contentHolder);
+        root.setTop(navBar);
         root.setBottom(status);
         var scene = new Scene(root, 1220, 780);
         scene.getStylesheets().add(css("/app.css"));
@@ -197,8 +245,9 @@ public class ClientApp extends Application {
         rebuildFilterOptions();
         stage.setScene(scene);
         stage.setMinWidth(1080);
-        stage.setTitle("University Timetable & Reservations");
+        stage.setTitle("Universitat — University Services");
         stage.show();
+        contentHolder.getChildren().setAll(buildLandingView());
         render();
 
         var t = new Thread(this::connectionLoop);
@@ -250,6 +299,7 @@ public class ClientApp extends Application {
         updateAuth();
         status.setText("");
         refresh();
+        render();
     }
 
     void onDisconnected() {
@@ -258,6 +308,7 @@ public class ClientApp extends Application {
         admin = false;
         updateAuth();
         status.setText("Server unreachable (" + HOST + ":" + PORT + "), retrying...");
+        render();
     }
 
     void onMessage(String[] f) {
@@ -268,12 +319,32 @@ public class ClientApp extends Application {
                 admin = userRole.equals("admin");
                 user = f[2];
                 updateAuth();
+                showTimetable();
                 render();
                 if (loginDlg != null) loginDlg.close();
+                if (f.length > 3 && f[3].equals("1") && passwordChangeDlg == null) showForcedPasswordChange();
             }
-            case "LOGGEDOUT" -> { user = null; userRole = null; admin = false; updateAuth(); render(); }
+            case "LOGGEDOUT" -> {
+                user = null;
+                userRole = null;
+                admin = false;
+                if (passwordChangeDlg != null) passwordChangeDlg.close();
+                updateAuth();
+                showLanding();
+                render();
+            }
+            case "PASSWORD_CHANGED" -> {
+                if (passwordChangeDlg != null) {
+                    passwordChangeMsg.setText("Password updated.");
+                    passwordChangeDlg.close();
+                }
+                passwordChangeDlg = null;
+                status.setText("Password changed successfully");
+                refresh();
+            }
             case "OK", "ERR" -> {
                 if (loginDlg != null) loginMsg.setText(f[1]);
+                else if (passwordChangeDlg != null) passwordChangeMsg.setText(f[1]);
                 else {
                     status.setText(f[1]);
                     if (freeList != null) freeList.setPlaceholder(new Label(f[1]));
@@ -297,6 +368,15 @@ public class ClientApp extends Application {
             case "BOOKINGS" -> {
                 bookings = Arrays.stream(f).skip(1).map(Booking::parse).toList();
                 rebuildFilterOptions();
+                render();
+            }
+            case "CAMPUS_UPDATES" -> {
+                campusUpdates = Arrays.stream(f).skip(1).map(CampusUpdate::parse).toList();
+                if (updatesList != null) updatesList.getItems().setAll(campusUpdates);
+                render();
+            }
+            case "RECENT_NOTIFICATIONS" -> {
+                recentNotifications = Arrays.stream(f).skip(1).map(RecentNotification::parse).toList();
                 render();
             }
             case "FREEROOMS" -> {
@@ -461,15 +541,30 @@ public class ClientApp extends Application {
     void changed() { refresh(); render(); }
 
     void refresh() {
-        var r = range();
+        LocalDate from;
+        LocalDate to;
+        if (activeView.equals("HOME")) {
+            from = LocalDate.now();
+            to = from.plusDays(30);
+        } else {
+            LocalDate[] dates = range();
+            from = dates[0];
+            to = dates[1];
+        }
         send("ROOMS");
         send("CLASSES");
         send("TEACHERS");
-        send("LIST\t" + r[0] + "\t" + r[1]);
+        send("LIST\t" + from + "\t" + to);
+        send("CAMPUS_UPDATES");
+        send("RECENT_NOTIFICATIONS");
     }
 
     // ---------- drawing (07:30-21:15 range, whole-hour labels on axis) ----------
     void render() {
+        if (activeView.equals("HOME")) {
+            contentHolder.getChildren().setAll(buildLandingView());
+            return;
+        }
         switch (view) {
             case "MONTH" -> {
                 title.setText(YearMonth.from(anchor).format(MONTH));
@@ -485,6 +580,145 @@ public class ClientApp extends Application {
                 center.setContent(timetable(List.of(m, m.plusDays(1), m.plusDays(2), m.plusDays(3), m.plusDays(4))));
             }
         }
+    }
+
+    void showLanding() {
+            activeView = "HOME";
+            contentHolder.getChildren().setAll(buildLandingView());
+            refresh();
+        }
+
+        void showTimetable() {
+            activeView = "TIMETABLE";
+            contentHolder.getChildren().setAll(calendarPage);
+            refresh();
+            render();
+        }
+
+        Node buildLandingView() {
+            var feed = new VBox(18);
+            feed.setPadding(new Insets(28, 30, 30, 30));
+            feed.getStyleClass().add("landing-feed");
+            var heading = new Label("Campus updates");
+            heading.getStyleClass().add("landing-heading");
+            feed.getChildren().add(heading);
+
+            var notificationCards = new VBox(9);
+            if (recentNotifications.isEmpty()) {
+                notificationCards.getChildren().add(emptyMessage("No recent timetable notifications."));
+            } else {
+                recentNotifications.forEach(item -> notificationCards.getChildren().add(
+                        updateCard(notificationText(item.kind()), item.createdAt().format(UPDATE_DATE), "notification-card")));
+            }
+            feed.getChildren().add(feedSection("Notifications", notificationCards));
+
+            var noticeCards = new VBox(9);
+            List<CampusUpdate> notices = campusUpdates.stream().filter(item -> item.kind().equals("notice")).toList();
+            if (notices.isEmpty()) noticeCards.getChildren().add(emptyMessage("There are no current notices."));
+            else notices.forEach(item -> noticeCards.getChildren().add(updateCard(item.title(), item.body(), "notice-card")));
+            feed.getChildren().add(feedSection("Notices", noticeCards));
+
+            var eventCards = new VBox(9);
+            List<CampusUpdate> publishedEvents = campusUpdates.stream().filter(item -> item.kind().equals("event")).toList();
+            if (publishedEvents.isEmpty() && upcomingBookings().isEmpty()) {
+                eventCards.getChildren().add(emptyMessage("No upcoming events are listed."));
+            } else {
+                publishedEvents.forEach(item -> eventCards.getChildren().add(
+                        updateCard(item.displayText(), item.body(), "event-card")));
+                upcomingBookings().stream().limit(5).forEach(item -> eventCards.getChildren().add(
+                        updateCard(item.start().format(UPDATE_DATE) + " · " + item.subject(),
+                                item.classGroup() + " · Room " + item.room(), "event-card")));
+            }
+            feed.getChildren().add(feedSection("Events", eventCards));
+
+            var feedScroll = new ScrollPane(feed);
+            feedScroll.setFitToWidth(true);
+            feedScroll.getStyleClass().add("landing-scroll");
+            HBox.setHgrow(feedScroll, Priority.ALWAYS);
+
+            var brand = new Label("UNIVERSITAT");
+            brand.getStyleClass().add("landing-brand");
+            var appName = new Label("University\nServices");
+            appName.getStyleClass().add("landing-app-name");
+            var description = new Label("Your timetable, recruitment information, and campus updates in one place.");
+            description.setWrapText(true);
+            description.getStyleClass().add("landing-description");
+
+            var authTitle = new Label(user == null ? "Welcome" : "Welcome back");
+            authTitle.getStyleClass().add("landing-card-title");
+            var authDescription = new Label(user == null
+                    ? "Sign in to open the timetable and room reservation service."
+                    : "Signed in as " + user + " (" + userRole + ").");
+            authDescription.setWrapText(true);
+            var loginButton = new Button(user == null ? "Log in to timetable" : "Open timetable");
+            loginButton.getStyleClass().add("landing-primary");
+            loginButton.setMaxWidth(Double.MAX_VALUE);
+            loginButton.setOnAction(e -> {
+                if (user == null) showLogin();
+                else showTimetable();
+            });
+            var accountNote = new Label("Accounts are created by university administration.");
+            accountNote.setWrapText(true);
+            accountNote.getStyleClass().add("small");
+            var loginCard = new VBox(12, authTitle, authDescription, loginButton, accountNote);
+            loginCard.setPadding(new Insets(20));
+            loginCard.getStyleClass().add("landing-card");
+
+            var sidebar = new VBox(20, brand, appName, description, new Region(), loginCard);
+            sidebar.setPadding(new Insets(34, 30, 30, 10));
+            sidebar.setMinWidth(290);
+            sidebar.setPrefWidth(350);
+            sidebar.getStyleClass().add("landing-sidebar");
+            VBox.setVgrow(sidebar.getChildren().get(3), Priority.ALWAYS);
+
+            var page = new HBox(feedScroll, sidebar);
+            page.getStyleClass().add("landing-page");
+            return page;
+        }
+
+        List<Booking> upcomingBookings() {
+            LocalDateTime now = LocalDateTime.now();
+            return bookings.stream().filter(booking -> !booking.start().isBefore(now))
+                    .sorted(Comparator.comparing(Booking::start)).toList();
+        }
+
+        VBox feedSection(String heading, Node content) {
+            var title = new Label(heading);
+            title.getStyleClass().add("feed-section-title");
+            var section = new VBox(10, title, content);
+            section.getStyleClass().add("feed-section");
+            return section;
+        }
+
+        Node updateCard(String titleText, String bodyText, String styleClass) {
+            var title = new Label(titleText);
+            title.setWrapText(true);
+            title.getStyleClass().add("update-title");
+            var body = new Label(bodyText);
+            body.setWrapText(true);
+            var card = new VBox(6, title, body);
+            card.getStyleClass().addAll("update-card", styleClass);
+            return card;
+        }
+
+        Node emptyMessage(String message) {
+            var label = new Label(message);
+            label.setWrapText(true);
+            label.getStyleClass().add("empty-feed");
+            return label;
+        }
+
+        String notificationText(String eventType) {
+            return switch (eventType) {
+                case "BookingCreated" -> "A timetable reservation was added";
+                case "BookingRescheduled" -> "A timetable reservation was changed";
+                case "BookingCancelled" -> "A timetable reservation was cancelled";
+                default -> "A timetable update was recorded";
+            };
+        }
+
+    static String decodeField(String value) {
+        return new String(Base64.getUrlDecoder().decode(value), UTF_8);
     }
 
     Node timetable(List<LocalDate> days) {
@@ -865,23 +1099,16 @@ public class ClientApp extends Application {
         var dlg = new Dialog<Void>();
         dlg.setTitle("Log in");
         var name = new TextField();
-        name.setPromptText("username");
+        name.setPromptText("university username or email");
         var pass = new PasswordField();
         pass.setPromptText("password");
-        var accountType = new ComboBox<String>();
-        accountType.getItems().setAll("Student", "Teacher");
-        accountType.setValue("Student");
-        var accountTypeRow = new HBox(8, new Label("Register new account as:"), accountType);
         var msg = new Label();
         msg.setWrapText(true);
         msg.setMaxWidth(440);
         var login = new Button("Log in");
-        var register = new Button("Register");
         login.setDefaultButton(true);
         login.setOnAction(e -> send("LOGIN\t" + name.getText() + "\t" + pass.getText()));
-        register.setOnAction(e -> send("REGISTER\t" + name.getText() + "\t" + pass.getText() + "\t"
-                + accountType.getValue().toLowerCase(Locale.ROOT)));
-        var box = new VBox(8, name, pass, accountTypeRow, new HBox(8, login, register), msg);
+        var box = new VBox(8, name, pass, login, new Label("New accounts are provided by university administration."), msg);
         box.setPadding(new Insets(10));
         dlg.getDialogPane().setContent(box);
         dlg.getDialogPane().setPrefWidth(480);
@@ -891,6 +1118,60 @@ public class ClientApp extends Application {
         loginMsg = msg;
         dlg.showAndWait();
         loginDlg = null;
+    }
+
+    void showForcedPasswordChange() {
+        var dlg = new Dialog<Void>();
+        dlg.setTitle("Change temporary password");
+        var temporaryNotice = new Label("You must choose a new password before using the timetable.");
+        temporaryNotice.setWrapText(true);
+        var nextPassword = new PasswordField();
+        nextPassword.setPromptText("New password (at least 12 characters)");
+        var confirmPassword = new PasswordField();
+        confirmPassword.setPromptText("Confirm new password");
+        var message = new Label();
+        message.setWrapText(true);
+        var change = new ButtonType("Change password", ButtonBar.ButtonData.OK_DONE);
+        var logout = new ButtonType("Log out", ButtonBar.ButtonData.CANCEL_CLOSE);
+        dlg.getDialogPane().getButtonTypes().setAll(change, logout);
+        dlg.getDialogPane().setContent(new VBox(8, temporaryNotice, nextPassword, confirmPassword, message));
+        dlg.getDialogPane().setPrefWidth(480);
+        themed(dlg);
+        passwordChangeDlg = dlg;
+        passwordChangeMsg = message;
+        dlg.setOnCloseRequest(event -> {
+            if (userRole != null
+                    && !message.getText().equals("Logging out...")
+                    && !message.getText().equals("Password updated.")) {
+                event.consume();
+            }
+        });
+        dlg.setOnShown(event -> {
+            var changeButton = (Button) dlg.getDialogPane().lookupButton(change);
+            var logoutButton = (Button) dlg.getDialogPane().lookupButton(logout);
+            changeButton.addEventFilter(javafx.event.ActionEvent.ACTION, action -> {
+                String first = nextPassword.getText();
+                if (first.length() < 12 || first.length() > 100) {
+                    message.setText("Use a password of 12-100 characters.");
+                    action.consume();
+                } else if (!first.equals(confirmPassword.getText())) {
+                    message.setText("The passwords do not match.");
+                    action.consume();
+                } else {
+                    send("CHANGE_PASSWORD\t" + first);
+                    action.consume();
+                }
+            });
+            logoutButton.addEventFilter(javafx.event.ActionEvent.ACTION, action -> {
+                message.setText("Logging out...");
+                send("LOGOUT");
+            });
+        });
+        dlg.setOnHidden(event -> {
+            passwordChangeDlg = null;
+            passwordChangeMsg = null;
+        });
+        dlg.show();
     }
 
     void showFreeRooms() {
@@ -987,21 +1268,90 @@ public class ClientApp extends Application {
         teacherBox.setPadding(new Insets(12));
         tabs.getTabs().add(new Tab("Teacher", teacherBox));
 
-        // Tab 4: User roles
+        // Tab 4: User accounts and roles
         var userName = new TextField();
         userName.setPromptText("username");
+        var teacherPassword = new PasswordField();
+        teacherPassword.setPromptText("temporary password (12+ characters)");
+        var createTeacher = new Button("Create teacher account");
+        createTeacher.setOnAction(e -> {
+            send("CREATE_TEACHER\t" + userName.getText().trim() + "\t" + teacherPassword.getText());
+            teacherPassword.clear();
+        });
         var role = new ComboBox<String>();
         role.getItems().setAll("student", "teacher", "admin");
         role.setValue("student");
         var roleBtn = new Button("Set role");
         roleBtn.setOnAction(e -> send("SETROLE\t" + userName.getText().trim() + "\t" + role.getValue()));
-        var userBox = new VBox(8, new Label("Username:"), userName, new Label("Role:"), role, roleBtn);
+        var userBox = new VBox(8, new Label("Teacher username / existing account username:"), userName,
+                new Label("Temporary password:"), teacherPassword, createTeacher,
+                new Separator(), new Label("Set role for this username:"), role, roleBtn);
         userBox.setPadding(new Insets(12));
         tabs.getTabs().add(new Tab("Users", userBox));
+
+        var updateKind = new ComboBox<String>();
+        updateKind.getItems().setAll("notice", "event");
+        updateKind.setValue("notice");
+        var updateTitle = new TextField();
+        updateTitle.setPromptText("Title");
+        var updateBody = new TextArea();
+        updateBody.setPromptText("Message");
+        updateBody.setWrapText(true);
+        updateBody.setPrefRowCount(4);
+        var eventDate = new DatePicker(LocalDate.now().plusDays(1));
+        var eventTime = new TextField("12:00");
+        eventTime.setPromptText("Time (HH:mm)");
+        eventDate.disableProperty().bind(updateKind.valueProperty().isEqualTo("notice"));
+        eventTime.disableProperty().bind(updateKind.valueProperty().isEqualTo("notice"));
+        var publishUpdate = new Button("Publish");
+        publishUpdate.setOnAction(e -> {
+            String eventAt = "";
+            if (updateKind.getValue().equals("event") && eventDate.getValue() != null) {
+                eventAt = eventDate.getValue() + "T" + eventTime.getText().trim();
+            }
+            send("ADDUPDATE\t" + updateKind.getValue() + "\t"
+                    + encodeField(updateTitle.getText()) + "\t" + encodeField(updateBody.getText()) + "\t"
+                    + encodeField(eventAt));
+        });
+        updatesList = new ListView<>();
+        updatesList.getItems().setAll(campusUpdates);
+        updatesList.setPrefHeight(210);
+        updatesList.setCellFactory(view -> new ListCell<>() {
+            @Override
+            protected void updateItem(CampusUpdate item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                } else {
+                    setText((item.kind().equals("event") ? "[Event] " : "[Notice] ")
+                            + item.displayText() + "\n" + item.body());
+                }
+            }
+        });
+        var removeUpdate = new Button("Remove selected");
+        removeUpdate.setOnAction(e -> {
+            CampusUpdate selected = updatesList.getSelectionModel().getSelectedItem();
+            if (selected != null) send("DELETEUPDATE\t" + selected.id());
+        });
+        var updateBox = new VBox(8,
+                new Label("Type:"), updateKind,
+                new Label("Title:"), updateTitle,
+                new Label("Message:"), updateBody,
+                new Label("Event date and time (events only):"), new HBox(8, eventDate, eventTime),
+                publishUpdate, new Separator(), new Label("Published campus updates:"),
+                updatesList, removeUpdate);
+        updateBox.setPadding(new Insets(12));
+        tabs.getTabs().add(new Tab("Campus updates", updateBox));
+        send("CAMPUS_UPDATES");
 
         dlg.getDialogPane().setContent(tabs);
         dlg.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
         themed(dlg);
         dlg.showAndWait();
+        updatesList = null;
+    }
+
+    static String encodeField(String value) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(value.getBytes(UTF_8));
     }
 }

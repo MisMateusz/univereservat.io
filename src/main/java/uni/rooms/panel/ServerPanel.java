@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -72,6 +73,7 @@ public final class ServerPanel extends Application {
         Path configured = configuredProjectDirectory();
         projectDirectory.setText(configured.toString());
         projectDirectory.setEditable(false);
+        refreshAdminCredentials();
 
         var choose = new Button("Choose project folder");
         choose.setOnAction(event -> chooseProjectDirectory());
@@ -98,7 +100,7 @@ public final class ServerPanel extends Application {
 
         adminUsername.setEditable(false);
         adminPassword.setEditable(false);
-        adminPassword.setPromptText("Shown when a new admin is created");
+        adminPassword.setPromptText("Saved in the project .env file");
         var credentials = new VBox(6,
                 new Label("Admin credentials"),
                 new Label("Username"),
@@ -211,6 +213,7 @@ public final class ServerPanel extends Application {
             return;
         }
         projectDirectory.setText(selected.getAbsolutePath());
+        refreshAdminCredentials();
         restartLogStream();
         refreshStatus();
     }
@@ -344,11 +347,25 @@ public final class ServerPanel extends Application {
         if (credentials.find()) {
             String username = credentials.group(1);
             String password = credentials.group(2);
+            boolean persisted = false;
+            try {
+                persisted = persistEnvironmentValue(projectPath().resolve(".env"),
+                        "TIMETABLE_ADMIN_PASSWORD", password);
+            } catch (IOException e) {
+                appendLog("Server Panel",
+                        "Could not save the generated admin password in .env; it will not be available after closing this panel.");
+            }
+            boolean saved = persisted;
             Platform.runLater(() -> {
                 adminUsername.setText(username);
                 adminPassword.setText(password);
             });
-            appendLog("Server Panel", "New admin credentials are pinned in the lower panel.");
+            appendLog("Server Panel", saved
+                    ? "Admin password saved to the project .env for future restarts."
+                    : "Admin credentials are pinned in the lower panel.");
+            if (saved) {
+                runCompose("up", "-d", "--force-recreate", "timetable-service");
+            }
             return;
         }
 
@@ -372,7 +389,77 @@ public final class ServerPanel extends Application {
             if (selected == null || ALL_SOURCES.equals(selected) || selected.equals(source)) {
                 logs.scrollTo(visibleLogs.size() - 1);
             }
-        });
+            });
+    }
+
+    private void refreshAdminCredentials() {
+            adminUsername.setText("admin");
+            try {
+                String password = readEnvironmentValue(projectPath().resolve(".env"), "TIMETABLE_ADMIN_PASSWORD");
+                adminPassword.setText(password);
+                if (password.isEmpty()) {
+                    adminPassword.setPromptText("Created on first start and saved to .env");
+                }
+            } catch (IOException e) {
+                adminPassword.clear();
+                adminPassword.setPromptText("Could not read the project .env file");
+                appendLog("Server Panel", "Could not read TIMETABLE_ADMIN_PASSWORD from the project .env.");
+            }
+    }
+
+    static String readEnvironmentValue(Path file, String key) throws IOException {
+            if (!Files.isRegularFile(file)) return "";
+            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                String value = environmentValue(line, key);
+                if (value != null) return value;
+            }
+            return "";
+    }
+
+    static boolean persistEnvironmentValue(Path file, String key, String value) throws IOException {
+            List<String> lines = Files.isRegularFile(file)
+                    ? new ArrayList<>(Files.readAllLines(file, StandardCharsets.UTF_8))
+                    : new ArrayList<>();
+            for (int i = 0; i < lines.size(); i++) {
+                String existing = environmentValue(lines.get(i), key);
+                if (existing == null) continue;
+                if (!existing.isEmpty()) return false;
+                lines.set(i, key + "=" + value);
+                writeEnvironmentFile(file, lines);
+                return true;
+            }
+            lines.add(key + "=" + value);
+            writeEnvironmentFile(file, lines);
+            return true;
+    }
+
+    private static String environmentValue(String line, String key) {
+            String normalized = line.startsWith("\uFEFF") ? line.substring(1) : line;
+            String trimmed = normalized.trim();
+            String prefix = key + "=";
+            if (!trimmed.startsWith(prefix)) return null;
+            String value = trimmed.substring(prefix.length()).trim();
+            if (value.length() >= 2
+                    && ((value.startsWith("\"") && value.endsWith("\""))
+                    || (value.startsWith("'") && value.endsWith("'")))) {
+                return value.substring(1, value.length() - 1);
+            }
+            return value;
+    }
+
+    private static void writeEnvironmentFile(Path file, List<String> lines) throws IOException {
+            Path absolute = file.toAbsolutePath().normalize();
+            Path temporary = Files.createTempFile(absolute.getParent(), ".env-", ".tmp");
+            try {
+                Files.write(temporary, lines, StandardCharsets.UTF_8);
+                try {
+                    Files.move(temporary, absolute, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                    Files.move(temporary, absolute, StandardCopyOption.REPLACE_EXISTING);
+            }
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
     }
 
     private void shutdownPanel() {
