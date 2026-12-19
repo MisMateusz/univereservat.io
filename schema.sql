@@ -3,16 +3,21 @@ CREATE DATABASE IF NOT EXISTS uni_rooms
   COLLATE utf8mb4_unicode_ci;
 USE uni_rooms;
 
-DROP TABLE IF EXISTS bookings, subjects, teachers, class_groups, rooms, users;
+DROP TABLE IF EXISTS campus_updates, bookings, subjects, teachers, class_groups, rooms, users;
 
 -- ---------------------------------------------------------------- 1. users
 CREATE TABLE users (
   id        INT UNSIGNED          NOT NULL AUTO_INCREMENT,
-  username  VARCHAR(30)           NOT NULL,
+  username  VARCHAR(254)          NOT NULL,
+  email     VARCHAR(254)          NULL,
   pass_hash VARCHAR(255)          NOT NULL,
   role      ENUM('student', 'teacher', 'admin') NOT NULL DEFAULT 'student',
+  must_change_password BOOLEAN    NOT NULL DEFAULT FALSE,
+  recruitment_application_id VARCHAR(64) NULL,
   CONSTRAINT pk_users          PRIMARY KEY (id),
   CONSTRAINT uq_users_username UNIQUE (username),
+  CONSTRAINT uq_users_email UNIQUE (email),
+  CONSTRAINT uq_users_recruitment_application UNIQUE (recruitment_application_id),
   CONSTRAINT ck_users_username CHECK (CHAR_LENGTH(TRIM(username)) >= 3)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -93,6 +98,17 @@ CREATE TABLE event_outbox (
   PRIMARY KEY (id),
   UNIQUE KEY uq_event_outbox_id (event_id),
   KEY ix_event_outbox_pending (published_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE campus_updates (
+  id         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  kind       ENUM('notice', 'event') NOT NULL,
+  title      VARCHAR(150) NOT NULL,
+  body       VARCHAR(2000) NOT NULL,
+  event_at   DATETIME NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  KEY ix_campus_updates_event_at (kind, event_at, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- =====================================================================================

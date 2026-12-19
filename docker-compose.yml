@@ -54,6 +54,23 @@ services:
       timeout: 3s
       retries: 30
 
+  recruitment-db:
+    image: mysql:8.4
+    restart: unless-stopped
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASS:?set DB_ROOT_PASS in .env}
+      MYSQL_DATABASE: recruitment
+      MYSQL_USER: recruitment
+      MYSQL_PASSWORD: ${DB_PASS:?set DB_PASS in .env}
+    volumes:
+      - recruitment-db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
   timetable-service:
     build:
       context: .
@@ -68,6 +85,7 @@ services:
       DB_URL: jdbc:mysql://db:3306/uni_rooms
       DB_USER: rooms
       DB_PASS: ${DB_PASS:?set DB_PASS in .env}
+      TIMETABLE_ADMIN_PASSWORD: ${TIMETABLE_ADMIN_PASSWORD:-}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       PORT: 5556
       HTTP_PORT: 8081
@@ -106,7 +124,36 @@ services:
       NOTIFICATION_DB_USER: notifications
       NOTIFICATION_DB_PASS: ${DB_PASS:?set DB_PASS in .env}
 
+  recruitment-service:
+    build:
+      context: .
+      dockerfile: services/recruitment-service/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      recruitment-db:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+    environment:
+      RECRUITMENT_DB_URL: jdbc:mysql://recruitment-db:3306/recruitment
+      RECRUITMENT_DB_USER: recruitment
+      RECRUITMENT_DB_PASS: ${DB_PASS:?set DB_PASS in .env}
+      RECRUITMENT_HTTP_PORT: 8082
+      RECRUITMENT_ADMIN_EMAIL: ${RECRUITMENT_ADMIN_EMAIL:?set RECRUITMENT_ADMIN_EMAIL in .env}
+      RECRUITMENT_ADMIN_PASSWORD: ${RECRUITMENT_ADMIN_PASSWORD:?set RECRUITMENT_ADMIN_PASSWORD in .env}
+      RECRUITMENT_CREDENTIAL_ENCRYPTION_KEY: ${RECRUITMENT_CREDENTIAL_ENCRYPTION_KEY:-}
+      RECRUITMENT_COOKIE_SECURE: ${RECRUITMENT_COOKIE_SECURE:-false}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      GMAIL_USERNAME: ${GMAIL_USERNAME:-}
+      GMAIL_APP_PASSWORD: ${GMAIL_APP_PASSWORD:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      GMAIL_SMTP_HOST: ${GMAIL_SMTP_HOST:-smtp.gmail.com}
+      GMAIL_SMTP_PORT: ${GMAIL_SMTP_PORT:-587}
+    ports:
+      - "8082:8082"
+
 volumes:
   db-data:
   kafka-data:
   notification-db-data:
+  recruitment-db-data:
